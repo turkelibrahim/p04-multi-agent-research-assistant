@@ -88,8 +88,8 @@ class ResearchRepository:
                             key_concepts_json, model_calls, search_calls,
                             prompt_tokens, completion_tokens, total_tokens,
                             token_measurement_type, estimated_cost_usd, research_quality,
-                            error_type, error_message
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            error_type, error_message, llm_engine, fallback_reason, parent_run_id, quality_score
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             m.run_id,
@@ -118,6 +118,10 @@ class ResearchRepository:
                             m.research_quality,
                             m.error_type,
                             self._scrub(m.error_message),
+                            m.llm_engine,
+                            self._scrub(m.fallback_reason),
+                            m.parent_run_id,
+                            bundle.report.quality_score if bundle.report else None,
                         ),
                     )
 
@@ -177,8 +181,8 @@ class ResearchRepository:
                                 author, published_date, retrieved_at, language, provider, is_mock,
                                 evidence_level, source_type, retrieval_method, retrieved_content,
                                 relevance_score, relevance_assessment, credibility_score, is_accessible,
-                                content_fingerprint, duplicate_of_source_id
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                content_fingerprint, duplicate_of_source_id, exclusion_reason
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 m.run_id,
@@ -203,6 +207,7 @@ class ResearchRepository:
                                 1 if src.is_accessible else 0,
                                 src.content_fingerprint,
                                 src.duplicate_of_source_id,
+                                self._scrub(src.exclusion_reason),
                             ),
                         )
 
@@ -368,19 +373,40 @@ class ResearchRepository:
                     r.status,
                     r.model_calls,
                     r.search_calls,
+                    json_extract(p.report_json, '$.title') AS title,
+                    r.quality_score,
                     (SELECT COUNT(*) FROM sources s WHERE s.run_id = r.run_id) AS source_count,
                     (SELECT COUNT(*) FROM claims c WHERE c.run_id = r.run_id) AS total_claim_count,
                     (
                         SELECT COUNT(*) FROM verifications v
                         WHERE v.run_id = r.run_id AND v.is_final = 1 AND v.verdict = 'supported'
                     ) AS supported_claim_count
-                FROM research_runs r
+                FROM research_runs r LEFT JOIN reports p ON p.run_id = r.run_id
                 ORDER BY r.started_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def load_settings(self) -> dict:
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute("SELECT settings_json FROM app_settings WHERE id = 1").fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def save_settings(self, settings: dict) -> None:
+        with closing(get_connection(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO app_settings VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET settings_json=excluded.settings_json",
+                (json.dumps(settings, ensure_ascii=False),),
+            )
+
+    def child_runs(self, run_id: str) -> list[dict]:
+        with closing(get_connection(self.db_path)) as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT run_id, question FROM research_runs WHERE parent_run_id = ? ORDER BY started_at DESC",
+                (run_id,),
+            )]
 
     def load_run_bundle(self, run_id: str) -> RunBundle | None:
         """Kaydedilmiş çalışmayı tüm turları, kaynakları ve raporuyla birlikte yeniden yükler."""
@@ -417,6 +443,9 @@ class ResearchRepository:
                 token_measurement_type=run_row["token_measurement_type"] if "token_measurement_type" in run_row.keys() else "unmeasured",
                 estimated_cost_usd=run_row["estimated_cost_usd"] if "estimated_cost_usd" in run_row.keys() else None,
                 research_quality=run_row["research_quality"] if "research_quality" in run_row.keys() else "high",
+                llm_engine=run_row["llm_engine"],
+                fallback_reason=run_row["fallback_reason"],
+                parent_run_id=run_row["parent_run_id"],
                 error_type=run_row["error_type"],
                 error_message=run_row["error_message"],
             )
@@ -477,6 +506,7 @@ class ResearchRepository:
                     is_mock=bool(r["is_mock"]),
                     evidence_level=EvidenceLevel(r["evidence_level"]),
                     source_type=SourceType(r["source_type"]) if "source_type" in r.keys() else SourceType.TRUSTED_SECONDARY_ANALYSIS,
+                    exclusion_reason=r["exclusion_reason"],
                     retrieval_method=r["retrieval_method"] if "retrieval_method" in r.keys() else "search_snippet",
                     retrieved_content=r["retrieved_content"] if "retrieved_content" in r.keys() else "",
                     relevance_score=r["relevance_score"] if "relevance_score" in r.keys() else 1.0,
@@ -588,6 +618,13 @@ class ResearchRepository:
                 "SELECT * FROM reports WHERE run_id = ?", (run_id,)
             ).fetchone()
             report = FinalReport.model_validate_json(rep_row["report_json"]) if rep_row else None
+            if report and report.supported_findings and "key_facts" not in report.model_fields_set:
+                from p04_research.workflow.report_items import report_items
+
+                report = report.model_copy(update=report_items(
+                    report.supported_findings, metadata.language.value, None, question=metadata.question,
+                    sub_questions=report.sub_questions, limitations=report.limitations,
+                ))
 
             return RunBundle(
                 metadata=metadata,

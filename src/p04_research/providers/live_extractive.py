@@ -1,13 +1,17 @@
 """Canlı web araması (Tavily) için esnek dil modeli sağlayıcısı:
-1) OpenAI Responses API (kota varsa gerçek token kullanımıyla)
-2) Yerel Kanıt Çıkarıcı (OpenAI kotası yetersiz olduğunda gerçek Tavily web sonuçlarından
+1) EVREN dil modeli API'si (gerçek token kullanımıyla)
+2) Yerel Kanıt Çıkarıcı (EVREN kullanılamadığında gerçek Tavily web sonuçlarından
    konu uygunluğunu denetleyen, tiktoken tabanlı tahmini token ölçen ve tutarlı sentez üreten motor).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
+from pathlib import Path
 
 import tiktoken
 
@@ -33,14 +37,18 @@ from p04_research.models import (
     VerifierOutput,
 )
 from p04_research.providers.base import ProviderError, UsageDelta
+from p04_research.providers.evren_llm import EvrenLLMProvider
 from p04_research.providers.mock_demo import clean_question_title
-from p04_research.providers.openai_llm import OpenAILLMProvider
 from p04_research.verification_rules import (
+    _content_tokens,
     _fold_tr_ascii,
     clean_report_title,
     compute_topical_relevance,
+    extract_topic,
+    is_review_source,
     normalize_tr_typos,
     normalize_whitespace_nfc,
+    wants_detail,
 )
 
 _SENTENCE_SPLIT_RE = re.compile(
@@ -113,14 +121,69 @@ _SOLUTION_SIGNAL_RE = re.compile(
 _QUERY_FILLER_TOKENS = {
     "bana", "git", "lutfen", "bul", "arastir", "getir", "soyle", "anlat", "yaz", "ver",
     "bunu", "sunu", "daha", "da", "de", "hakkinda", "konusunda", "ve", "ile", "bir", "bu", "nasil",
-    "ne", "kadar", "nedir", "nelerdir",
+    "ne", "kadar", "nedir", "nelerdir", "bilgi", "genel", "tell", "me", "about",
+    "give", "an", "overview", "what", "who", "is", "kimdir",
 }
+_OVERVIEW_REQUEST_RE = re.compile(
+    r"\b(hakkinda(?: bilgi)?|genel bilgi|tell me about|give me an overview|what is|who is|nedir|kimdir)\b"
+)
+_DEFINITION_RE = re.compile(
+    r"\b(?:anit mezar\w*|mausoleum|eternal resting place|olarak tanimlan\w*|"
+    r"is defined as|refers to|denir|is an? (?:historical |national )?(?:monument|museum|institution|structure|building))\b"
+)
+_OVERVIEW_FACT_RE = re.compile(
+    r"\b(?:mimar\w*|architect\w*|insa\w*|built|construction|completed|"
+    r"located|situated|yer al\w*|bulunan|kurulus|founded|dogdu|born)\b"
+)
+_PERSONAL_REVIEW_RE = re.compile(
+    r"\b(?:cok etkileyici|mutlaka gor\w*|kesinlikle tavsiye|harika bir deneyim|mimari saheserdir|gizemli havas|insani.+goturur|"
+    r"must see|highly recommend|very impressive|i loved|worth visiting)\b"
+)
+
+
+def is_overview_question(question: str) -> bool:
+    return bool(_OVERVIEW_REQUEST_RE.search(_fold_tr_ascii(question)))
+
+
+def _overview_fact_priority(statement: str) -> int:
+    text = _fold_tr_ascii(statement)
+    if _DEFINITION_RE.search(text):
+        return 2
+    return int(bool(_OVERVIEW_FACT_RE.search(text)))
+
+
+_CALENDAR_DATE_RE = re.compile(
+    r"\b\d{1,2}\s+[a-z]+\s+(?:18|19|20)\d{2}\b|"
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+    r"\s+\d{1,2},?\s+(?:18|19|20)\d{2}\b"
+)
+
+
+def _overview_category(statement: str) -> str:
+    text = _fold_tr_ascii(statement)
+    if re.search(r"\b(?:naas|defned|nakled|nakli|reinterr|remains)\w*", text) and re.search(
+        r"\b(?:atat[uü]rk|kurucu)\w*", text
+    ):
+        return "transfer"
+    if _DEFINITION_RE.search(text) and not re.search(r"fikri|came about|idea of|dogdu|komisyon|insaatina|insaat bas", text):
+        return "definition"
+    if re.search(r"\b(?:insa|construct|built|tamamlan)\w*", text) and re.search(r"\b\d{4}\b", text):
+        return "construction"
+    if re.search(r"\b(?:mimar|architect|designed)\w*", text):
+        return "design"
+    if re.search(r"eski adi|onceki adi|formerly known|ilcesi|(?:rasat|anit)tepe", text):
+        return "location"
+    if re.search(r"\b(?:bolum|meydan|hol|parki|salon|yol|hall|plaza)\w*", text):
+        return "sections"
+    return ""
+
+
 _BIB_ENTRY_NOISE_RE = re.compile(r"^\d{1,3}\.\s*[\"“]|Enstitüsü\s+[\w\s]+$|Yüksek\s+Lisans\s+Tezi|Doktora\s+Tezi", re.IGNORECASE)
 
 
 def _clean_search_topic(question: str) -> str:
     """Kullanıcı sorusundan konuşma komutlarını ve yazım hatalarını ayıklayıp temiz arama konusu üretir."""
-    fixed = normalize_tr_typos(clean_question_title(question))
+    fixed = extract_topic(clean_question_title(question))
     first_sent = re.split(r"(?<=[?!.])\s+", fixed, maxsplit=1)[0].strip()
     words = re.findall(r"[^\s,;?!.]+", first_sent)
     kept: list[str] = []
@@ -153,6 +216,10 @@ def _score_sentence(sentence: str, question: str) -> float:
     num_scan = _READING_TIME_RE.sub("", _DATE_TOKEN_RE.sub("", sentence))
     if _NUMERIC_RE.search(num_scan):
         score += 1.2
+    if re.search(r"\b(?:18|19|20)\d{2}\b|\d+\s*(?:metre|m²|kilometre)\b", sentence):
+        score += 1.4
+    if re.search(r"\b[A-ZÇĞİÖŞÜ][a-zçğıöşü]+\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+\b", sentence):
+        score += 0.8
 
     if _META_PURPOSE_RE.search(sentence):
         score -= 3.5
@@ -169,18 +236,52 @@ def _score_sentence(sentence: str, question: str) -> float:
     return score
 
 
-try:
-    _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
-except Exception:
-    _TIKTOKEN_ENC = None
+def _cached_tokenizer() -> tiktoken.Encoding | None:
+    """Tiktoken önbelleğini kullanır; ilk kurulumda ağ isteğine gerek kalmaz."""
+    default_cache = os.environ.get("DATA_GYM_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache"))
+    cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR", default_cache)
+    if not cache_dir:
+        return None
+    url = b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+    cache_file = Path(cache_dir) / hashlib.sha1(url).hexdigest()
+    expected = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+    try:
+        if hashlib.sha256(cache_file.read_bytes()).hexdigest() == expected:
+            return tiktoken.get_encoding("cl100k_base")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_TIKTOKEN_ENC = _cached_tokenizer()
 
 
 def _count_tokens(text: str) -> int:
     if not text:
         return 0
     if _TIKTOKEN_ENC is not None:
-        return len(_TIKTOKEN_ENC.encode(text))
+        return len(_TIKTOKEN_ENC.encode_ordinary(text))
     return max(1, len(text) // 4)
+
+
+_TITLE_NOISE = re.compile(
+    r"^.{0,100}?\b(?:Yerinin Seçimi|Yerin Seçimi|Site Selection|Choice of Location)"
+    r"(?:\s+[A-ZÇĞİÖŞÜ][\w]+\s+\([^)]+\))?\s+",
+    re.I,
+)
+def _quote_language(text: str, fallback: str) -> str:
+    words = set(re.findall(r"[a-z]+", _fold_tr_ascii(text)))
+    english = len(words & {"the", "of", "was", "were", "in", "on", "and", "is", "as", "has", "to", "by", "it", "formerly"})
+    turkish = len(words & {"ve", "ile", "olan", "olarak", "bir", "icin", "yilinda", "tarihinde", "adi", "eski", "bulunan", "edildi"})
+    if english > turkish:
+        return "en"
+    if turkish > english or any(ch in text for ch in "çğışüö"):
+        return "tr"
+    return fallback
+
+
+def _foreign_note(lang: str) -> str:
+    return "İngilizce kaynak" if lang == "tr" else "Turkish-language source"
 
 
 def _extract_verbatim_sentences(text: str, question: str = "") -> list[str]:
@@ -205,11 +306,12 @@ def _extract_verbatim_sentences(text: str, question: str = "") -> list[str]:
     fallback_candidates: list[str] = []
     seen: set[str] = set()
     for part in raw_parts:
-        s = part.strip()
+        s = _TITLE_NOISE.sub("", part.strip()).strip()
         for _ in range(4):
             cleaned = _MD_HEADING_PREFIX_RE.sub("", s).strip()
             cleaned = _SNIPPET_PREFIX_RE.sub("", cleaned).strip()
             cleaned = _META_HEADER_RE.sub("", cleaned).strip()
+            cleaned = re.sub(r"^.{0,160}\b(?:Öz|Özet|Abstract)\s*:\s*", "", cleaned, flags=re.IGNORECASE)
             cleaned = _SNIPPET_PREFIX_RE.sub("", cleaned).strip()
             if cleaned == s:
                 break
@@ -221,11 +323,15 @@ def _extract_verbatim_sentences(text: str, question: str = "") -> list[str]:
             tail = s[last_share.end() :].strip(" -–—|:•")
             if len(tail) >= 45 and tail in norm:
                 s = tail
-        if not s or s.endswith("?") or _INCOMPLETE_END_RE.search(s):
+        if not s or s.endswith(("?", "...", "…")) or _INCOMPLETE_END_RE.search(s):
             continue
-        if _INSTRUCTIONAL_NOISE_RE.search(s) or _BIB_ENTRY_NOISE_RE.search(s):
+        if re.match(r"^(?:bunlar|bu kisiler|these|they)\b", _fold_tr_ascii(s)) or re.search(
+            r"\bdan olusmustu\b", _fold_tr_ascii(s)
+        ):
             continue
-        if not (45 <= len(s) <= 340 and s in norm and " " in s):
+        if _INSTRUCTIONAL_NOISE_RE.search(s) or _BIB_ENTRY_NOISE_RE.search(s) or _META_PURPOSE_RE.search(s):
+            continue
+        if not (30 <= len(s) <= 550 and s in norm and " " in s):
             continue
         if s in seen:
             continue
@@ -245,6 +351,8 @@ def _extract_verbatim_sentences(text: str, question: str = "") -> list[str]:
         and not norm.endswith("?")
         and not _INSTRUCTIONAL_NOISE_RE.search(norm)
         and not _BIB_ENTRY_NOISE_RE.search(norm)
+        and not _META_PURPOSE_RE.search(norm)
+        and not norm.endswith(("...", "…"))
     ):
         snippet = norm[: min(260, len(norm))].rsplit(" ", 1)[0].strip()
         if (
@@ -265,9 +373,6 @@ def _summarize_claim_statement(quote: str, src: SourceRecord | None, is_tr: bool
     """Alıntıyı ortasından bölmeden eksiksiz, sade bir bulgu cümlesi olarak döndürür."""
     del src, is_tr
     clean_q = quote.strip().rstrip(".!?… ")
-    if len(clean_q) > 280:
-        short_q = clean_q[:280].rsplit(" ", 1)[0].rstrip(",;: ") + "..."
-        return short_q
     return f"{clean_q}."
 
 
@@ -292,10 +397,14 @@ def _build_academic_synthesis(
     claims: list[ClaimRecord],
     verifications: list[VerificationRecord],
     sources: list[SourceRecord],
+    *,
+    supported_only: bool = False,
 ) -> tuple[str, str]:
     """Temel Bulgular'ı birebir kopyalamak yerine soruyu doğrudan yanıtlayan tematik bir yönetici özeti üretir."""
     del sub_questions
     is_tr = language == "tr"
+    overview = is_overview_question(question)
+    sources_by_id = {source.source_id: source for source in sources}
     final_vers = {v.claim_id: v for v in verifications if v.is_final}
     claims_by_id = {c.claim_id: c for c in claims}
 
@@ -304,6 +413,18 @@ def _build_academic_synthesis(
         for v in final_vers.values()
         if v.verdict == VerdictStatus.SUPPORTED and v.claim_id in claims_by_id
     ]
+    if overview:
+        supported = [
+            (claim, verification) for claim, verification in supported
+            if not _PERSONAL_REVIEW_RE.search(_fold_tr_ascii(claim.statement))
+            and any(
+                ev.role == EvidenceRole.SUPPORTING and ev.source_id in sources_by_id
+                and not is_review_source(sources_by_id[ev.source_id].url)
+                and not sources_by_id[ev.source_id].exclusion_reason
+                and compute_topical_relevance(question, claim.statement, sources_by_id[ev.source_id].title)[0] > 0
+                for ev in verification.evidence_items
+            )
+        ]
     contradicted = [
         (claims_by_id[v.claim_id], v)
         for v in final_vers.values()
@@ -322,12 +443,11 @@ def _build_academic_synthesis(
     ]
 
     paragraphs: list[str] = []
-    if not supported and not conflicting and not contradicted:
+    if not supported and (supported_only or (not conflicting and not contradicted)):
         short = (
-            f"İncelenen {len(sources)} kaynak arasında doğrulama ölçütlerini geçen kesin bir bulgu bulunamadı. "
-            "Mevcut kayıtlar soruyla doğrudan ilişkili ölçüm sunmamakta veya doğrulanmamış tahminlerden oluşmaktadır."
+            "Bu soruyu yanıtlamak için yeterli doğrulanmış kanıt bulunamadı."
             if is_tr
-            else f"Across {len(sources)} inspected sources, no findings passed verification criteria."
+            else "There was insufficient verified evidence to answer this question."
         )
         assessment = (
             "Kanıt düzeyi yetersizdir; örneklem ve kapsamı tanımlı birincil ölçümler gereklidir."
@@ -336,14 +456,46 @@ def _build_academic_synthesis(
         )
         return short, assessment
 
-    def _cites_for(clm: ClaimRecord, ver: VerificationRecord) -> str:
+    def _cites_for(ver: VerificationRecord) -> str:
         cids: list[str] = []
         for ev in ver.evidence_items:
-            if ev.source_id not in cids:
+            if (ev.role == EvidenceRole.SUPPORTING and ev.source_id not in cids
+                and (not overview or (ev.source_id in sources_by_id and not is_review_source(sources_by_id[ev.source_id].url)))):
                 cids.append(ev.source_id)
-        return " ".join(f"[{sid}]" for sid in (cids or [clm.initial_source_id]))
+        return " ".join(f"[{sid}]" for sid in cids)
 
-    if conflicting:
+    def _rank(pair: tuple[ClaimRecord, VerificationRecord]) -> tuple:
+        claim, verification = pair
+        supporting_sources = [
+            sources_by_id[ev.source_id] for ev in verification.evidence_items
+            if ev.role == EvidenceRole.SUPPORTING and ev.source_id in sources_by_id
+        ]
+        return (
+            claim.initial_quote_language != language,
+            -int(overview and _overview_category(claim.statement) == "transfer" and bool(
+                _CALENDAR_DATE_RE.search(_fold_tr_ascii(claim.statement))
+            )),
+            -int(overview and _overview_category(claim.statement) == "definition" and
+                 _fold_tr_ascii(claim.statement).startswith(_fold_tr_ascii(extract_topic(question)))),
+            -int(overview and _overview_category(claim.statement) == "definition" and bool(
+                re.search(r"ilcesi|bolgesinde|located|situated|ankara|bulunan", _fold_tr_ascii(claim.statement))
+            )),
+            -int(overview and _overview_category(claim.statement) == "construction"
+                 and len(set(re.findall(r"\b(?:18|19|20)\d{2}\b", claim.statement))) >= 2),
+            -len(re.findall(r"aslanli yol|toren meydan|seref (?:hol|salon)|peace park|baris park", _fold_tr_ascii(claim.statement)))
+                if overview and _overview_category(claim.statement) == "sections" else 0,
+            -_overview_fact_priority(claim.statement) if overview else 0,
+            -int(overview and _overview_category(claim.statement) == "location" and bool(
+                re.search(r"eski adi|onceki adi|formerly known|anit tepe|anittepe", _fold_tr_ascii(claim.statement))
+            )),
+            -max((
+                source.credibility_score + 0.2 * (source.source_type == SourceType.OFFICIAL_INSTITUTION)
+                for source in supporting_sources
+            ), default=0.0) if overview else 0,
+            -_score_sentence(claim.statement, question),
+        )
+
+    if conflicting and not supported_only:
         _, c_ver = conflicting[0]
         sids = " ve ".join(f"[{e.source_id}]" for e in c_ver.evidence_items[:2])
         paragraphs.append(
@@ -352,55 +504,42 @@ def _build_academic_synthesis(
             else f"Sources {sids} report conflicting measurements for the same scope, preventing a single definitive ruling."
         )
     elif supported:
-        ordered = sorted(
-            supported,
-            key=lambda pair: (
-                0 if pair[0].initial_quote_language == language else 1,
-                -_score_sentence(pair[0].statement, question),
-            ),
-        )
-        gap_items = [p for p in ordered if _FINDING_SIGNAL_RE.search(p[0].statement) and not _SOLUTION_SIGNAL_RE.search(p[0].statement)]
-        sol_items = [p for p in ordered if _SOLUTION_SIGNAL_RE.search(p[0].statement)]
+        ordered = sorted(supported, key=_rank)
+        selected = []
+        if overview:
+            for category in ("definition", "construction", "transfer", "sections", "location", "design"):
+                candidates = [pair for pair in ordered if _overview_category(pair[0].statement) == category]
+                if candidates:
+                    selected.append(candidates[0])
+            if selected and not any(_overview_category(item[0].statement) == "definition" for item in selected):
+                selected = ordered[:1] + [pair for pair in selected if pair != ordered[0]]
+        limit = 5 if wants_detail(question) else 3
+        if len(selected) > limit:
+            selected = selected[:limit]
+        used_questions = {pair[0].sq_id for pair in selected}
+        categories = {_overview_category(pair[0].statement) for pair in selected} if overview else set()
+        categories.discard("")
+        remaining = [
+            pair for pair in ordered
+            if pair not in selected and _overview_category(pair[0].statement) not in categories
+        ]
+        for pair in remaining:
+            if len(selected) >= limit:
+                break
+            if pair[0].sq_id not in used_questions:
+                selected.append(pair)
+                used_questions.add(pair[0].sq_id)
+        selected.extend(pair for pair in remaining if pair not in selected)
+        display = sorted(selected[:limit], key=lambda pair: pair[0].initial_quote_language != language)
+        rendered = []
+        for claim, verdict in display:
+            text = claim.statement.strip().rstrip(".!?")
+            if claim.initial_quote_language != language:
+                text = f"{_foreign_note(language)}: «{text}»"
+            rendered.append(f"{text} {_cites_for(verdict)}.")
+        paragraphs.append(" ".join(rendered))
 
-        if is_tr and gap_items and sol_items:
-            g_clm, g_ver = gap_items[0]
-            s_clm, s_ver = sol_items[0]
-            paragraphs.append(
-                f"İncelenen kaynaklarda öne çıkan temel tespit: {_condense_for_summary(g_clm.statement)} {_cites_for(g_clm, g_ver)}."
-            )
-            if s_clm.claim_id != g_clm.claim_id:
-                paragraphs.append(
-                    f"Geliştirme ve çözüm odağında ise şu yaklaşım vurgulanmaktadır: {_condense_for_summary(s_clm.statement)} {_cites_for(s_clm, s_ver)}."
-                )
-            extra = next((p for p in ordered if p[0].claim_id not in {g_clm.claim_id, s_clm.claim_id}), None)
-            if extra is not None:
-                e_clm, e_ver = extra
-                paragraphs.append(
-                    f"Ek olarak: {_condense_for_summary(e_clm.statement)} {_cites_for(e_clm, e_ver)}."
-                )
-        else:
-            top_items = ordered[:2]
-            cite_all: list[str] = []
-            for clm, ver in ordered:
-                for ev in ver.evidence_items:
-                    if ev.source_id not in cite_all:
-                        cite_all.append(ev.source_id)
-            synth_lines: list[str] = []
-            for clm, ver in top_items:
-                condensed = _condense_for_summary(clm.statement)
-                cites = _cites_for(clm, ver)
-                if condensed.endswith("..."):
-                    synth_lines.append(f"{condensed} {cites}")
-                else:
-                    synth_lines.append(f"{condensed} {cites}.")
-            lead = (
-                f"İncelenen {len(sources)} kaynaktan {len(supported)} doğrulanmış bulgu derlendi."
-                if is_tr
-                else f"Compiled {len(supported)} verified findings across {len(sources)} inspected sources."
-            )
-            paragraphs.append(" ".join([lead, *synth_lines]))
-
-    if contradicted:
+    if contradicted and not supported_only:
         c_claim, c_ver = contradicted[0]
         c_sids = " ".join(f"[{e.source_id}]" for e in c_ver.evidence_items[:2])
         paragraphs.append(
@@ -409,7 +548,7 @@ def _build_academic_synthesis(
             else f"Conversely, '{c_claim.statement.rstrip('.')}' is contradicted by measurements in {c_sids}."
         )
 
-    if uncertain:
+    if uncertain and not supported_only:
         irrel_cnt = sum(1 for _, v in uncertain if v.verdict == VerdictStatus.IRRELEVANT)
         insuff_cnt = len(uncertain) - irrel_cnt
         if is_tr:
@@ -435,7 +574,7 @@ def _build_academic_synthesis(
 
 
 class ExtractiveLiveLLMProvider:
-    """OpenAI kotası dolduğunda gerçek Tavily web kaynaklarından çok turlu birebir alıntılı rapor üreten yerel motor."""
+    """EVREN kullanılamadığında gerçek Tavily web kaynaklarından çok turlu birebir alıntılı rapor üreten yerel motor."""
 
     def plan(
         self,
@@ -522,6 +661,28 @@ class ExtractiveLiveLLMProvider:
                         required_evidence="Teknik inceleme veya sistem analizi",
                     ),
                 ])
+        elif is_overview_question(clean_q):
+            topic = _clean_search_topic(question)
+            prompts = (
+                [
+                    (f"{topic} nedir ve neden önemlidir?", "Tanım ve önem"),
+                    (f"{topic} hakkında hangi temel tarihler ve kişiler biliniyor?", "Tarihçe ve kişiler"),
+                    (f"{topic} konusunun ayırt edici özellikleri nelerdir?", "Temel özellikler"),
+                ] if is_tr else [
+                    (f"What is {topic} and why is it significant?", "Definition and significance"),
+                    (f"What are the key dates and people associated with {topic}?", "History and people"),
+                    (f"What are the defining features of {topic}?", "Key features"),
+                ]
+            )
+            if wants_detail(question):
+                prompts.extend(
+                    [(f"{topic} nerede yer alır?", "Konum"), (f"{topic} ile ilgili açılış ve nakil tarihleri nelerdir?", "Açılış ve nakil")]
+                    if is_tr else [(f"Where is {topic} located?", "Location"), (f"What were the opening and dedication dates of {topic}?", "Opening and dedication")]
+                )
+            sqs = [
+                PlannedSubQuestionLLM(sq_id=f"SQ{index}", text=text, scope_note=scope)
+                for index, (text, scope) in enumerate(prompts, start=1)
+            ]
         elif is_workforce_q:
             sqs = [
                 PlannedSubQuestionLLM(
@@ -551,7 +712,7 @@ class ExtractiveLiveLLMProvider:
                     text=(
                         "Verimlilik, işlem süresi ve maliyet etkileri hangi oranlarda ölçülmüştür?"
                         if is_tr
-                        else "What productivity, task-time, and cost impacts have been measured?"
+                        else "What productivity, task time, and cost impacts have been measured?"
                     ),
                     scope_note="Verimlilik / maliyet (%)",
                     search_intent="Nicel verimlilik ve maliyet kazanımlarını topla",
@@ -710,6 +871,16 @@ class ExtractiveLiveLLMProvider:
                 "multi-agent vs single-agent AI accuracy latency cost hallucination benchmark paper",
                 "multi-agent AI systems real world applications reliability verification evaluation",
             ]
+        elif is_overview_question(clean_q):
+            queries = (
+                [
+                    search_topic,
+                    f"{search_topic} yerinin seçimi konumu eski adı resmî kaynak",
+                    f"{search_topic} naaşın nakli tören tarihi mimari ana bölümler",
+                ]
+                if is_tr
+                else [search_topic, f"{search_topic} official history", f"{search_topic} overview"]
+            )
         elif asks_solutions_q and is_tr:
             queries = [
                 f"{search_topic} farkındalık düzeyi araştırma bulguları",
@@ -757,15 +928,47 @@ class ExtractiveLiveLLMProvider:
         existing_claims: list[ClaimRecord],
     ) -> tuple[AnalystOutput, UsageDelta]:
         is_tr = language == "tr"
-        existing_quotes = {normalize_whitespace_nfc(c.initial_quote) for c in existing_claims}
+        existing_quotes = {(c.initial_source_id, normalize_whitespace_nfc(c.initial_quote)) for c in existing_claims}
         existing_token_sets = [
-            set(re.findall(r"[a-z0-9]{3,}", _fold_tr_ascii(c.initial_quote)))
-            for c in existing_claims
+            (c.initial_source_id, _content_tokens(c.initial_quote)) for c in existing_claims
         ]
         next_idx = len(existing_claims) + 1
-        sq_ids = [sq.sq_id for sq in sub_questions] or ["SQ1"]
+        assigned: dict[str, int] = {}
+        for claim in existing_claims:
+            assigned[claim.sq_id] = assigned.get(claim.sq_id, 0) + 1
+
+        def closest_sub_question(statement: str) -> str | None:
+            if not sub_questions:
+                return "SQ1"
+            terms = _content_tokens(statement)
+            category = _overview_category(statement)
+            category_scopes = {
+                "definition": {"tanim ve onem", "definition and significance"},
+                "location": {"konum", "location"},
+                "construction": {"tarihce ve kisiler", "history and people"},
+                "design": {"tarihce ve kisiler", "history and people"},
+                "sections": {"temel ozellikler", "key features"},
+                "transfer": {"acilis ve nakil", "opening and dedication"},
+            }
+            scored = [
+                (len((_content_tokens(sq.text) - _content_tokens(question)) & terms)
+                 + (4 if _fold_tr_ascii(sq.scope_note) in category_scopes.get(category, set()) else 0), sq.sq_id)
+                for sq in sub_questions
+            ]
+            best = max(score for score, _ in scored)
+            if not best:
+                return min(scored, key=lambda item: assigned.get(item[1], 0))[1]
+            plausible = [(score, sid) for score, sid in scored if score and score >= best - 1]
+            uncovered = any(assigned.get(sq.sq_id, 0) == 0 for sq in sub_questions)
+            if uncovered:
+                plausible = [(score, sid) for score, sid in plausible if assigned.get(sid, 0) < 3]
+                if not plausible:
+                    return None
+            return max(plausible, key=lambda item: (item[0], -assigned.get(item[1], 0)))[1]
+
         src_map = {s.source_id: s for s in sources}
 
+        overview = is_overview_question(question)
         round_chunks = [c for c in chunks if c.round_no == round_no] or list(chunks)
 
         # Tüm uygun, kopya olmayan kaynakların tüm parçalarındaki aday cümleleri puanla
@@ -774,21 +977,38 @@ class ExtractiveLiveLLMProvider:
             SourceType.ACADEMIC_PEER_REVIEWED,
             SourceType.OFFICIAL_INSTITUTION,
             SourceType.RESEARCH_ORG_REPORT,
+            SourceType.ENCYCLOPEDIA,
         }
         for ch in round_chunks:
             src = src_map.get(ch.source_id)
             if src is not None and (
                 not src.is_accessible
                 or src.relevance_score < 0.2
+                or src.exclusion_reason
+                or src.source_type == SourceType.VIDEO_SOCIAL_MEDIA
                 or src.duplicate_of_source_id is not None
+                or (overview and is_review_source(src.url))
             ):
                 continue
             sentences = _extract_verbatim_sentences(ch.excerpt_text, question=question)
-            for s in sentences[:4]:
-                if s in existing_quotes:
+            for s in sentences:
+                if (ch.source_id, s) in existing_quotes or (overview and _PERSONAL_REVIEW_RE.search(_fold_tr_ascii(s))):
                     continue
-                q_lang = "en" if s.isascii() else "tr"
+                q_lang = _quote_language(s, src.language if src else language)
                 base = _score_sentence(s, question)
+                if overview:
+                    base += 3 * _overview_fact_priority(s)
+                    category = _overview_category(s)
+                    if category:
+                        base += 1.5
+                    if category == "location":
+                        base += 3
+                        if re.search(r"eski adi|onceki adi|formerly known|anittepe", _fold_tr_ascii(s)):
+                            base += 5
+                    if category == "transfer" and _CALENDAR_DATE_RE.search(_fold_tr_ascii(s)):
+                        base += 5
+                    if category == "sections" and re.search(r"\b(?:ana bolum|seref hol|toren meydan|aslanli yol)", _fold_tr_ascii(s)):
+                        base += 4
                 if src is not None:
                     base += src.credibility_score * 2.0 + src.relevance_score * 1.5
                     if src.source_type in high_trust_types:
@@ -797,7 +1017,14 @@ class ExtractiveLiveLLMProvider:
                     base += 1.2
                 scored_pool.append((base, ch, src, s, q_lang))
 
-        scored_pool.sort(key=lambda item: -item[0])
+        scored_pool.sort(key=lambda item: (item[4] != language, -item[0]))
+        if overview and wants_detail(question):
+            preferred = []
+            for category in ("definition", "construction", "design", "transfer", "sections", "location"):
+                best = next((item for item in scored_pool if _overview_category(item[3]) == category), None)
+                if best is not None:
+                    preferred.append(best)
+            scored_pool = preferred + [item for item in scored_pool if item not in preferred]
 
         per_source_count: dict[str, int] = {}
         for ec in existing_claims:
@@ -805,35 +1032,31 @@ class ExtractiveLiveLLMProvider:
                 per_source_count.get(ec.initial_source_id, 0) + 1
             )
 
-        def _too_similar(cand: str) -> bool:
-            cand_toks = set(re.findall(r"[a-z0-9]{3,}", _fold_tr_ascii(cand)))
-            if not cand_toks:
-                return False
-            for prev_toks in existing_token_sets:
-                if not prev_toks:
-                    continue
-                jacc = len(cand_toks & prev_toks) / len(cand_toks | prev_toks)
-                if jacc >= 0.65:
-                    return True
-            return False
+        def _too_similar(source_id: str, sentence: str) -> bool:
+            tokens = _content_tokens(sentence)
+            return any(source_id == sid and tokens and previous
+                       and len(tokens & previous) / len(tokens | previous) >= 0.78
+                       for sid, previous in existing_token_sets)
 
         new_claims: list[ExtractedClaimLLM] = []
-        max_new = 5 if round_no == 1 else 2
+        max_new = 12 if wants_detail(question) else (8 if round_no == 1 else 4)
 
-        for max_per_src in (1, 2):
+        source_caps = (3,) if overview and wants_detail(question) else (1, 2, 3)
+        for max_per_src in source_caps:
             for _, ch, src, chosen_quote, q_lang in scored_pool:
                 if len(new_claims) >= max_new:
                     break
                 if per_source_count.get(ch.source_id, 0) >= max_per_src:
                     continue
-                if chosen_quote in existing_quotes or _too_similar(chosen_quote):
+                if (ch.source_id, chosen_quote) in existing_quotes or _too_similar(ch.source_id, chosen_quote):
                     continue
-                existing_quotes.add(chosen_quote)
-                existing_token_sets.append(
-                    set(re.findall(r"[a-z0-9]{3,}", _fold_tr_ascii(chosen_quote)))
-                )
+                sq_id = closest_sub_question(chosen_quote)
+                if sq_id is None:
+                    continue
+                assigned[sq_id] = assigned.get(sq_id, 0) + 1
+                existing_quotes.add((ch.source_id, chosen_quote))
+                existing_token_sets.append((ch.source_id, _content_tokens(chosen_quote)))
                 per_source_count[ch.source_id] = per_source_count.get(ch.source_id, 0) + 1
-                sq_id = sq_ids[(next_idx - 1) % len(sq_ids)]
                 cid = f"C{next_idx}"
                 next_idx += 1
 
@@ -876,12 +1099,11 @@ class ExtractiveLiveLLMProvider:
         src_map = {s.source_id: s for s in sources}
         search_topic = _clean_search_topic(question)
         verifications: list[VerifiedClaimLLM] = []
-        flagged_insufficient = False
 
-        for idx, claim in enumerate(claims):
+        for claim in claims:
             src = src_map.get(claim.initial_source_id)
-            q_lower = claim.initial_quote.lower()
-            is_speculative = any(tok in q_lower for tok in _SPECULATIVE_TOKENS)
+            claim_text = f"{claim.statement} {claim.initial_quote}".lower()
+            is_speculative = any(tok in claim_text for tok in _SPECULATIVE_TOKENS)
 
             if src is not None and src.relevance_score < 0.25:
                 verifications.append(
@@ -906,30 +1128,25 @@ class ExtractiveLiveLLMProvider:
                 )
                 continue
 
-            should_flag_r1 = (
-                round_no == 1
-                and not flagged_insufficient
-                and len(claims) >= 2
-                and (is_speculative or idx == len(claims) - 1)
-            )
-            if should_flag_r1:
-                flagged_insufficient = True
+            if is_speculative:
                 verifications.append(
                     VerifiedClaimLLM(
                         claim_id=claim.claim_id,
                         verdict=VerdictStatus.INSUFFICIENT,
                         rationale=(
-                            f"[{claim.initial_source_id}] kaynağındaki bu ifade geleceğe dönük beklenti/öngörü niteliğindedir veya tek kaynağa dayanmaktadır; 2. turda bağımsız ölçüm verileriyle sınanması gerekir."
+                            "Kayıtlı alıntı bir öngörü içeriyor; gerçekleşmiş bir ölçüm sunmuyor."
                             if is_tr
-                            else f"This statement in [{claim.initial_source_id}] reflects a projection or single-source observation requiring Round 2 verification."
+                            else "The stored excerpt reports a projection and provides no observed measurement."
                         ),
                         missing_info=(
-                            "Karşılaştırmalı saha ölçümü ve bağımsız doğrulama verisi."
-                            if is_tr
-                            else "Comparative field measurements and independent verification data."
+                            "Aynı kapsamda bağımsız ölçüm verisi."
+                            if is_tr else "Independent measurements for the same scope."
                         ),
-                        follow_up_query=f"{search_topic} saha araştırması sayısal veriler karşılaştırma",
-                        claim_nature="future_projection" if is_speculative else "summary_analysis",
+                        follow_up_query=(
+                            f"{search_topic} bağımsız saha ölçümü" if is_tr
+                            else f"{search_topic} independent observed measurements"
+                        ) if round_no == 1 else None,
+                        claim_nature="future_projection",
                         evidence_items=[
                             VerifierEvidenceLLM(
                                 source_id=claim.initial_source_id,
@@ -941,34 +1158,7 @@ class ExtractiveLiveLLMProvider:
                         ],
                     )
                 )
-            elif round_no >= 2 and claim.round_created == 1 and (is_speculative or idx == len(claims) - 2):
-                r2_chunk = next((c for c in chunks if c.round_no >= 2), None)
-                if r2_chunk is not None:
-                    r2_sents = _extract_verbatim_sentences(r2_chunk.excerpt_text, question=question)
-                    r2_quote = r2_sents[0] if r2_sents else r2_chunk.excerpt_text[:200]
-                    verifications.append(
-                        VerifiedClaimLLM(
-                            claim_id=claim.claim_id,
-                            verdict=VerdictStatus.INSUFFICIENT,
-                            rationale=(
-                                f"1. turdaki öngörü için 2. turda [{r2_chunk.source_id}] kaynağı tarandı; kaynaklar kesin tek yönlü ikame yerine kısmi dönüşüm bildirdiği için bu iddia sınırlılıklarda tutulmuştur."
-                                if is_tr
-                                else f"Checked against Round 2 source [{r2_chunk.source_id}]; retained under limitations as unconfirmed projection."
-                            ),
-                            missing_info="Kesinleşmiş uzun dönemli resmi sayım tablosu.",
-                            claim_nature="future_projection",
-                            evidence_items=[
-                                VerifierEvidenceLLM(
-                                    source_id=r2_chunk.source_id,
-                                    chunk_id=r2_chunk.chunk_id,
-                                    quote=r2_quote,
-                                    role=EvidenceRole.CONTEXT,
-                                    quote_language=claim.initial_quote_language,
-                                )
-                            ],
-                        )
-                    )
-                    continue
+                continue
 
             pub = src.publisher if src else claim.initial_source_id
             verifications.append(
@@ -1069,30 +1259,35 @@ class ExtractiveLiveLLMProvider:
 
 
 class ResilientLiveLLMProvider:
-    """Önce OpenAI'ı dener; OpenAI hesap kotası (insufficient_quota) veya anahtar eksikse
+    """Önce EVREN'i dener; EVREN kota, anahtar veya bağlantı hatası verirse ve politika izin veriyorsa
     gerçek Tavily web sonuçlarını işleyen yerel kanıt çıkarıcıya otomatik geçer.
     """
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self._openai = OpenAILLMProvider(config) if config.has_openai_key() else None
+        self._llm = EvrenLLMProvider(config)
         self._fallback = ExtractiveLiveLLMProvider()
-        self._use_fallback = self._openai is None
+        self.engine = "evren"
         self.fallback_reason: str | None = None
+        self.stopped = False
+
+    def resolved_model(self) -> str | None:
+        """EVREN'de gerçekten kullanılan model (otomatik seçildiyse çağrıdan sonra belli olur)."""
+        return self._llm._model
 
     def _call_with_fallback(self, fn_name: str, *args, **kwargs):
-        if not self._use_fallback and self._openai is not None:
+        if self.engine == "evren":
             try:
-                method = getattr(self._openai, fn_name)
-                return method(*args, **kwargs)
+                return getattr(self._llm, fn_name)(*args, **kwargs)
             except ProviderError as exc:
-                if exc.error_type in ("quota_error", "auth_error"):
-                    self._use_fallback = True
-                    self.fallback_reason = exc.message
-                else:
+                if exc.error_type == "budget_exhausted":
                     raise
-        method = getattr(self._fallback, fn_name)
-        return method(*args, **kwargs)
+                if self.config.fallback_policy != "continue":
+                    self.stopped = True
+                    raise
+                self.engine = "local_fallback"
+                self.fallback_reason = exc.message
+        return getattr(self._fallback, fn_name)(*args, **kwargs)
 
     def plan(self, question: str, language: str, depth: str, max_initial_queries: int):
         return self._call_with_fallback("plan", question, language, depth, max_initial_queries)

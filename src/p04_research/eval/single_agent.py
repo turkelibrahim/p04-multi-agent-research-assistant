@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import time
 
-import openai
 from pydantic import BaseModel, Field
 
 from p04_research.config import AppConfig
 from p04_research.eval.benchmark_dataset import BenchmarkCase
 from p04_research.eval.metrics import EvalClaimItem, EvalRunRecord
 from p04_research.models import VerdictStatus
+from p04_research.providers.evren_llm import EvrenLLMProvider
 
 
 class SingleAgentClaimLLM(BaseModel):
@@ -87,10 +87,10 @@ def run_single_agent_offline(case: BenchmarkCase) -> EvalRunRecord:
 
 
 def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunRecord:
-    """Aynı OpenAI modeli ve sabit kaynaklarla tek çağrılı tek ajan koşumu."""
+    """Aynı EVREN modeli ve sabit kaynaklarla tek çağrılı tek ajan koşumu."""
     t0 = time.monotonic()
     sources_by_id = {f"S{idx + 1}": src.content for idx, src in enumerate(case.sources)}
-    if not config.has_openai_key():
+    if not config.has_llm_key():
         return EvalRunRecord(
             case_id=case.case_id,
             method="single_agent",
@@ -101,7 +101,7 @@ def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunReco
             sources_by_id=sources_by_id,
         )
 
-    client = openai.OpenAI(api_key=config.openai_api_key, timeout=float(config.model_timeout_sec))
+    provider = EvrenLLMProvider(config)
     payload = json.dumps(
         {
             "question": case.question,
@@ -113,21 +113,12 @@ def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunReco
         ensure_ascii=False,
     )
     try:
-        resp = client.responses.parse(
-            model=config.openai_model,
-            input=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Answer the question in one pass using only the provided sources. "
-                        "Extract claims with cited_source_ids (e.g. ['S1']), quoted_source_id, and verbatim quoted_text."
-                    ),
-                },
-                {"role": "user", "content": payload},
-            ],
-            text_format=SingleAgentOutputLLM,
+        parsed, _ = provider._parse_structured(
+            "Answer the question in one pass using only the provided sources. "
+            "Extract claims with cited_source_ids (e.g. ['S1']), quoted_source_id, and verbatim quoted_text.",
+            payload,
+            SingleAgentOutputLLM,
         )
-        parsed: SingleAgentOutputLLM = resp.output_parsed
         claims = [
             EvalClaimItem(
                 claim_id=c.claim_id,

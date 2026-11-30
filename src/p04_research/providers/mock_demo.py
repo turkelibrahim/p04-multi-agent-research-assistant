@@ -127,26 +127,28 @@ DEMO_PRESETS: list[DemoPresetInfo] = [
 ]
 
 
-def detect_demo_scenario(text: str) -> str:
-    """Soru veya sorgu metninden hangi deterministik kurmaca senaryonun çalışacağını seçer."""
-    lower = normalize_whitespace_nfc(text).lower()
-    if any(k in lower for k in ("kütüphane", "kutuphane", "library", "bekleme", "turnike", "weekend visits")):
-        return "library_pilot"
-    if any(k in lower for k in ("yemekhane", "dining", "doluluk", "occupancy")):
-        return "conflicting_dining"
-    if any(k in lower for k in ("altyazı", "altyazi", "captioned", "video", "vize", "midterm")):
-        return "bilingual_videos"
-    if any(k in lower for k in ("bisiklet", "bike", "sürüş", "surus", "bağımsız mı", "bagimsiz mi")):
-        return "missing_date_and_duplicate"
-    if any(k in lower for k in ("ışınlanma", "isinlanma", "teleportation", "2029", "sıfır sonuç", "sifir sonuc")):
-        return "zero_results"
-    if any(k in lower for k in ("yapay zek", "ai ", "ajan", "iş dünyası", "is dunyasi", "çalışan", "calisan", "istihdam")):
-        return "ai_workforce_2026"
+DEMO_PRESET_KEYS = frozenset(preset.key for preset in DEMO_PRESETS)
+
+
+def detect_demo_scenario(text: str, preset_key: str | None = None) -> str:
+    """Varsayılan örnek soruyla tam eşleşme veya açık örnek seçimi kullanır."""
+    if preset_key is not None:
+        if preset_key not in DEMO_PRESET_KEYS:
+            raise ValueError("Geçersiz demo örneği.")
+        return preset_key
+    normalized = normalize_whitespace_nfc(text)
+    for preset in DEMO_PRESETS:
+        if normalized in (preset.default_question_tr, preset.default_question_en):
+            return preset.key
     return "custom_dynamic"
 
 
 class MockDemoProvider:
     """Çevrimdışı demo için hem LLMProvider hem SearchProvider sözleşmesini uygular."""
+
+    def __init__(self, question: str = "", preset_key: str | None = None) -> None:
+        self._preset_key = preset_key
+        self._scenario = detect_demo_scenario(question, preset_key)
 
     _S1_LIBRARY_TEXT = (
         "Pilot uygulama boyunca hafta içi danışma masasında ölçülen ortalama bekleme süresi "
@@ -213,7 +215,8 @@ class MockDemoProvider:
         depth: str,
         max_initial_queries: int,
     ) -> tuple[PlannerOutput, UsageDelta]:
-        scenario = detect_demo_scenario(question)
+        scenario = detect_demo_scenario(question, self._preset_key)
+        self._scenario = scenario
         is_tr = language == "tr"
         clean_q = clean_question_title(question)
         is_std = depth == "standard"
@@ -319,10 +322,10 @@ class MockDemoProvider:
                     text=(
                         "Verimlilik, görev tamamlama süresi ve operasyonel maliyet etkileri nelerdir?"
                         if is_tr
-                        else "What are the measured productivity, task-time, and cost impacts?"
+                        else "What are the measured productivity, task time, and cost impacts?"
                     ),
                     scope_note="Süre ve verimlilik oranı (%)",
-                    search_intent="İşlem süresi kısalması ve maliyet verilerini çıkar" if is_tr else "Extract task-time and cost ratios",
+                    search_intent="İşlem süresi kısalması ve maliyet verilerini çıkar" if is_tr else "Extract task time and cost ratios",
                     required_evidence="Örneklem büyüklüğü belli nicel verimlilik ölçümü" if is_tr else "Quantitative productivity measurement with sample size",
                 ),
             ]
@@ -618,7 +621,7 @@ class MockDemoProvider:
         return out, UsageDelta(model_calls=1, measurement_type="unmeasured")
 
     def search(self, query: str, max_results: int, depth: str) -> SearchResponse:
-        scenario = detect_demo_scenario(query)
+        scenario = self._scenario
         q_lower = normalize_whitespace_nfc(query).lower()
 
         if scenario == "library_pilot":
@@ -818,7 +821,7 @@ class MockDemoProvider:
         chunks: list[EvidenceChunk],
         existing_claims: list[ClaimRecord],
     ) -> tuple[AnalystOutput, UsageDelta]:
-        scenario = detect_demo_scenario(question)
+        scenario = detect_demo_scenario(question, self._preset_key)
         is_tr = language == "tr"
         claims: list[ExtractedClaimLLM] = []
 
@@ -1072,7 +1075,7 @@ class MockDemoProvider:
         sources: list[SourceRecord],
         chunks: list[EvidenceChunk],
     ) -> tuple[VerifierOutput, UsageDelta]:
-        scenario = detect_demo_scenario(question)
+        scenario = detect_demo_scenario(question, self._preset_key)
         is_tr = language == "tr"
         verifications: list[VerifiedClaimLLM] = []
 
@@ -1525,7 +1528,7 @@ class MockDemoProvider:
         verifications: list[VerificationRecord],
         sources: list[SourceRecord],
     ) -> tuple[ReporterSynthesisOutput, UsageDelta]:
-        scenario = detect_demo_scenario(question)
+        scenario = detect_demo_scenario(question, self._preset_key)
         is_tr = language == "tr"
         final_map = {v.claim_id: v for v in verifications if v.is_final}
         clean_q = clean_question_title(question)

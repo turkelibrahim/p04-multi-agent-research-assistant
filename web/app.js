@@ -1,739 +1,1014 @@
 "use strict";
 
+const main = document.querySelector("#workspace");
+const sidebar = document.querySelector("#sidebar");
 const state = {
-  config: null,
-  runs: [],
-  activeBundle: null,
-  activeTab: "report",
-  form: {
-    mode: "demo",
-    depth: "standard",
-    language: "tr",
-  },
-  isRunning: false,
+  config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr"},
+  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
 };
+const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+}[c]));
+const tr = (turkish, english) => state.draft.language === "en" ? english : turkish;
+const name = () => tr("Araştırma Asistanı", "Research Assistant");
+const route = () => location.hash.slice(1) || "/";
+const runLink = (id, tab = "") => "#/run/" + encodeURIComponent(id) + (tab ? "/" + tab : "");
+const tag = (label, kind = "") => `<span class="pill ${kind}">${h(label)}</span>`;
+const announce = (message) => { document.querySelector("#announcement").textContent = message; };
+const modeName = (mode) => mode === "live" ? tr("Canlı", "Live") : "Demo";
+const locale = () => state.draft.language === "en" ? "en-US" : "tr-TR";
 
-const els = {
-  sidebar: document.getElementById("sidebar"),
-  backdrop: document.getElementById("sidebar-backdrop"),
-  openSidebarBtn: document.getElementById("open-sidebar-btn"),
-  closeSidebarBtn: document.getElementById("close-sidebar-btn"),
-  brandHomeBtn: document.getElementById("brand-home-btn"),
-  newResearchBtn: document.getElementById("new-research-btn"),
-  mobileNewBtn: document.getElementById("mobile-new-btn"),
-  historySearch: document.getElementById("history-search"),
-  historyList: document.getElementById("history-list"),
-  clearHistoryBtn: document.getElementById("clear-history-btn"),
-  envStatusDot: document.getElementById("env-status-dot"),
-  envStatusText: document.getElementById("env-status-text"),
-
-  viewComposer: document.getElementById("view-composer"),
-  viewRunning: document.getElementById("view-running"),
-  viewReport: document.getElementById("view-report"),
-
-  researchForm: document.getElementById("research-form"),
-  questionInput: document.getElementById("question-input"),
-  submitBtn: document.getElementById("submit-btn"),
-  formError: document.getElementById("form-error"),
-  modeHint: document.getElementById("mode-hint"),
-  presetsGrid: document.getElementById("presets-grid"),
-
-  runningQuestion: document.getElementById("running-question"),
-  liveSteps: document.getElementById("live-steps"),
-
-  reportTitle: document.getElementById("report-title"),
-  reportMeta: document.getElementById("report-meta"),
-  dlMdBtn: document.getElementById("dl-md-btn"),
-  dlPdfBtn: document.getElementById("dl-pdf-btn"),
-  reportNotice: document.getElementById("report-notice"),
-  tabSourcesCount: document.getElementById("tab-sources-count"),
-  headingSummary: document.getElementById("heading-summary"),
-  headingFindings: document.getElementById("heading-findings"),
-  headingConflicts: document.getElementById("heading-conflicts"),
-  headingSources: document.getElementById("heading-sources"),
-  reportSummary: document.getElementById("report-summary"),
-  reportFindings: document.getElementById("report-findings"),
-  sectionConflicts: document.getElementById("section-conflicts"),
-  reportConflicts: document.getElementById("report-conflicts"),
-  reportBibliography: document.getElementById("report-bibliography"),
-  auditDetails: document.getElementById("audit-details"),
-  auditBody: document.getElementById("audit-body"),
-
-  sourceCards: document.getElementById("source-cards"),
-  sectionProvenance: document.getElementById("section-provenance"),
-  claimSelect: document.getElementById("claim-select"),
-  provenanceDetail: document.getElementById("provenance-detail"),
-
-  processStats: document.getElementById("process-stats"),
-  processFollowups: document.getElementById("process-followups"),
-  processTimeline: document.getElementById("process-timeline"),
-};
-
-function esc(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function formatDateShort(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace("T", " ");
-  return d.toLocaleDateString("tr-TR", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  });
-}
-
-function formatDateTime(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace("T", " ");
-  return d.toLocaleString("tr-TR", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function renderSourceAnchor(src) {
-  if (!src) return "";
-  const label = esc(src.display_label || src.clean_title || src.source_id);
-  if (src.has_external_url && src.url) {
-    return `<a class="source-link" href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(typeof data.detail === "string" ? data.detail : tr("Alanları kontrol edin.", "Check the fields."));
   }
-  return `<strong>${label}</strong>`;
+  return data;
 }
 
-function setView(viewName) {
-  els.viewComposer.classList.toggle("hidden", viewName !== "composer");
-  els.viewRunning.classList.toggle("hidden", viewName !== "running");
-  els.viewReport.classList.toggle("hidden", viewName !== "report");
-}
-
-function setActiveTab(tabName) {
-  state.activeTab = tabName;
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    const active = btn.dataset.tab === tabName;
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-selected", String(active));
-  });
-  document.getElementById("panel-report").classList.toggle("hidden", tabName !== "report");
-  document.getElementById("panel-sources").classList.toggle("hidden", tabName !== "sources");
-  document.getElementById("panel-process").classList.toggle("hidden", tabName !== "process");
-}
-
-function closeMobileSidebar() {
-  els.sidebar.classList.remove("is-open");
-  els.backdrop.classList.add("hidden");
-}
-
-function syncSegmentedControls() {
-  document.querySelectorAll(".seg-group").forEach((group) => {
-    const key = group.dataset.control;
-    const current = state.form[key];
-    group.querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.value === current);
-    });
-  });
-
-  if (state.form.mode === "live") {
-    if (state.config?.has_tavily_key) {
-      els.modeHint.textContent = "Canlı web araması aktif — güncel web kaynakları üzerinden doğrulama yapılır.";
-    } else {
-      els.modeHint.textContent = "Canlı arama için .env dosyasında Tavily API anahtarı tanımlı olmalıdır.";
-    }
-  } else {
-    els.modeHint.textContent = "Demo modu aktif — internet bağlantısı olmadan örnek veriyle çalışır.";
-  }
-}
-
-function renderPresets() {
-  const presets = state.config?.presets || [];
-  els.presetsGrid.innerHTML = presets
-    .map(
-      (p) =>
-        `<button type="button" class="preset-chip" data-preset="${esc(p.key)}" title="${esc(p.description)}">${esc(p.label)}</button>`
-    )
-    .join("");
-
-  els.presetsGrid.querySelectorAll(".preset-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const preset = presets.find((x) => x.key === chip.dataset.preset);
-      if (!preset) return;
-      els.questionInput.value =
-        state.form.language === "en" ? preset.question_en : preset.question_tr;
-      state.form.mode = "demo";
-      syncSegmentedControls();
-      els.formError.classList.add("hidden");
-      els.questionInput.focus();
-    });
-  });
+function renderSidebar() {
+  sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
+  sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+    <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
+    <div class="history" id="history-list"></div><div class="sidebar-footer">
+      <a href="#/settings">${tr("Ayarlar", "Settings")}</a><div class="row" id="connection-summary"></div>
+    </div>`;
+  renderHistory();
+  renderConnections();
 }
 
 function renderHistory() {
-  const filter = (els.historySearch.value || "").trim().toLowerCase();
-  const filtered = state.runs.filter((r) => {
-    if (!filter) return true;
-    return (
-      (r.display_title || "").toLowerCase().includes(filter) ||
-      (r.question || "").toLowerCase().includes(filter)
-    );
-  });
-
-  els.clearHistoryBtn.classList.toggle("hidden", state.runs.length === 0);
-
-  if (filtered.length === 0) {
-    els.historyList.innerHTML = `<div class="history-empty">${
-      state.runs.length === 0 ? "Henüz kayıtlı araştırma yok." : "Eşleşen kayıt bulunamadı."
-    }</div>`;
-    return;
-  }
-
-  const activeId = state.activeBundle?.metadata?.run_id;
-  els.historyList.innerHTML = filtered
-    .map((r) => {
-      const isActive = r.run_id === activeId && !els.viewReport.classList.contains("hidden");
-      const modeLbl = r.mode === "demo" ? "Demo" : "Web";
-      return `
-        <div class="history-item ${isActive ? "is-active" : ""}" data-run-id="${esc(r.run_id)}" role="listitem">
-          <div class="history-item-body">
-            <div class="history-item-title">${esc(r.display_title || r.question)}</div>
-            <div class="history-item-meta">${esc(formatDateShort(r.started_at))} · ${modeLbl} · ${r.supported_claim_count} bulgu</div>
-          </div>
-          <button type="button" class="history-del-btn" data-del-id="${esc(r.run_id)}" aria-label="Kaydı sil" title="Sil">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 6L6 18M6 6l12 12"/>
-            </svg>
-          </button>
-        </div>
-      `;
-    })
-    .join("");
-
-  els.historyList.querySelectorAll(".history-item").forEach((item) => {
-    item.addEventListener("click", (ev) => {
-      if (ev.target.closest(".history-del-btn")) return;
-      loadRun(item.dataset.runId);
-      closeMobileSidebar();
-    });
-  });
-
-  els.historyList.querySelectorAll(".history-del-btn").forEach((btn) => {
-    btn.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      await deleteRun(btn.dataset.delId);
-    });
-  });
+  const list = document.querySelector("#history-list");
+  if (!list) return;
+  let day = "";
+  const filter = state.filter.toLocaleLowerCase(locale());
+  const records = state.runs.filter(item => [item.display_title, item.question].some(
+    value => String(value || "").toLocaleLowerCase(locale()).includes(filter),
+  ));
+  list.innerHTML = records.map(item => {
+    const date = new Date(item.started_at).toLocaleDateString(locale());
+    const heading = date === day ? "" : `<strong class="history-date">${h(date)}</strong>`;
+    day = date;
+    const link = runLink(item.run_id);
+    return `${heading}<a href="${link}" ${location.hash.startsWith(link) ? 'aria-current="page"' : ""}>
+      ${h(item.display_title)}<small>${modeName(item.mode)} · ${item.supported_claim_count} ${tr("bulgu", "findings")}
+      · ${item.quality_score == null ? "—" : h(item.quality_score + "/100")}</small></a>`;
+  }).join("") || `<small>${tr("Araştırma bulunamadı.", "No research found.")}</small>`;
 }
 
-function renderProvenanceDetail(claimId) {
-  const list = state.activeBundle?.provenance || [];
-  const p = list.find((item) => item.claim_id === claimId) || list[0];
-  if (!p) {
-    els.provenanceDetail.innerHTML = "";
-    return;
-  }
-  const evHtml = (p.evidence_items || [])
-    .map((e) => `<div class="quote-block">"${esc(e.quote)}"</div>`)
-    .join("");
-
-  els.provenanceDetail.innerHTML = `
-    <div class="prov-box">
-      <h4>1. Tur İlk Dayanak</h4>
-      ${p.sub_question ? `<p class="finding-note" style="margin-top:0;margin-bottom:8px;">${esc(p.sub_question)}</p>` : ""}
-      <div class="quote-block">"${esc(p.initial_quote)}"</div>
-      ${
-        p.round1_verdict_label
-          ? `<p class="finding-note"><strong>${esc(p.round1_verdict_label)}:</strong> ${esc(p.round1_rationale || "")}</p>`
-          : ""
-      }
-    </div>
-    <div class="prov-box">
-      <h4>Sonuç ve Doğrulama</h4>
-      ${p.followup_query ? `<p class="finding-note" style="margin-top:0;">2. Tur sorgusu: ${esc(p.followup_query)}</p>` : ""}
-      <p style="margin:6px 0;"><strong>${esc(p.final_verdict_label || "-")}</strong>${p.final_round ? ` (Tur ${p.final_round})` : ""}</p>
-      <p class="finding-note" style="margin-top:0;">${esc(p.final_rationale || "")}</p>
-      ${evHtml}
-    </div>
-  `;
+function renderConnections() {
+  const el = document.querySelector("#connection-summary");
+  if (!el || !state.config) return;
+  el.innerHTML = [["EVREN", "llm", "llm"], ["Tavily", "search", "tavily"]].map(([label, check, key]) => {
+    const status = state.config[check + "_health"]?.status;
+    const present = state.config["has_" + key + "_key"];
+    const text = status === "ok" ? tr("Bağlı", "Connected")
+      : status === "error" ? tr("Hata", "Error")
+        : present ? tr("Test edilmedi", "Untested") : tr("Anahtar eksik", "Key missing");
+    return tag(label + " · " + text, status === "ok" ? "good" : status === "error" ? "bad" : "warn");
+  }).join("");
 }
 
-function renderBundle(bundle) {
-  state.activeBundle = bundle;
-  const m = bundle.metadata;
-  const rep = bundle.report;
-  const isEn = m.language === "en";
+function questionType(value) {
+  if (/karşılaştır|hangisi|\bvs\b|compare/i.test(value)) return tr("Karşılaştırmalı", "Comparative");
+  if (/\bkaç\b|ne kadar|how (many|much)|%/i.test(value)) return tr("Sayısal", "Quantitative");
+  if (/nedir|kimdir|hakkında|what is|who is/i.test(value)) return tr("Tanımsal", "Definitional");
+  return value.trim() ? tr("Açık uçlu", "Open-ended") : "—";
+}
 
-  els.reportTitle.textContent = rep?.display_title || m.display_title || m.question;
-  const findingCount = rep?.findings?.length ?? 0;
-  const bibCount = rep?.bibliography?.length ?? 0;
-  const demoPill =
-    m.mode === "demo"
-      ? `<span class="pill pill-demo">${isEn ? "Sample Data" : "Örnek Veri"}</span>`
-      : "";
-  els.reportMeta.innerHTML = `
-    <span>${findingCount} ${isEn ? "findings" : "bulgu"}</span>
-    <span>·</span>
-    <span>${bibCount} ${isEn ? "sources" : "kaynak"}</span>
-    <span>·</span>
-    <span>${esc(formatDateTime(m.started_at))}</span>
-    ${demoPill}
-  `;
+function select(name, label, entries, selected) {
+  return `<label>${label}<select name="${name}">${entries.map(([value, text]) =>
+    `<option value="${h(value)}" ${value === selected ? "selected" : ""}>${h(text)}</option>`).join("")}</select></label>`;
+}
 
-  els.dlMdBtn.href = `/api/runs/${encodeURIComponent(m.run_id)}/export/md`;
-  els.dlPdfBtn.href = `/api/runs/${encodeURIComponent(m.run_id)}/export/pdf`;
-  els.tabSourcesCount.textContent = String(bundle.sources?.length ?? 0);
-
-  const noticeText = rep?.error_notice || bundle.persist_error || "";
-  els.reportNotice.textContent = noticeText;
-  els.reportNotice.classList.toggle("hidden", !noticeText);
-
-  els.headingSummary.textContent = isEn ? "Short Answer" : "Kısa Yanıt";
-  els.headingFindings.textContent = isEn ? "Key Findings" : "Temel Bulgular";
-  els.headingConflicts.textContent = isEn ? "Conflicting Sources" : "Çelişen Kaynaklar";
-  els.headingSources.textContent = isEn ? "Sources" : "Kaynaklar";
-
-  // 1. Kısa Yanıt
-  els.reportSummary.innerHTML = rep?.short_answer_html || esc(rep?.short_answer || "");
-
-  // 2. Temel Bulgular
-  const findings = rep?.findings || [];
-  if (findings.length === 0) {
-    els.reportFindings.innerHTML = `<div class="finding-card"><p class="finding-note" style="margin:0;">${
-      isEn
-        ? "No findings passed verification rules in this run."
-        : "Bu çalışmada doğrulama kurallarını geçen destekli bulgu oluşmadı."
-    }</p></div>`;
-  } else {
-    els.reportFindings.innerHTML = findings
-      .map((f) => {
-        const srcHtml = f.source
-          ? `<div class="finding-source">${isEn ? "Source" : "Kaynak"}: ${renderSourceAnchor(f.source)}</div>`
-          : "";
-        if (f.is_duplicate_of_quote && f.primary_quote) {
-          return `
-            <article class="finding-card">
-              <p class="finding-text">${esc(f.primary_quote)}</p>
-              ${srcHtml}
-            </article>
-          `;
-        }
-        return `
-          <article class="finding-card">
-            <p class="finding-statement">${f.statement_html || esc(f.statement)}</p>
-            ${f.primary_quote ? `<div class="quote-block">"${esc(f.primary_quote)}"</div>` : ""}
-            ${f.explanatory_note ? `<p class="finding-note">${esc(f.explanatory_note)}</p>` : ""}
-            ${f.causation_warning ? `<p class="finding-note">${esc(f.causation_warning)}</p>` : ""}
-            ${srcHtml}
-          </article>
-        `;
-      })
-      .join("");
-  }
-
-  // 3. Çelişen Kaynaklar
-  const conflicts = rep?.conflicts || [];
-  els.sectionConflicts.classList.toggle("hidden", conflicts.length === 0);
-  els.reportConflicts.innerHTML = conflicts
-    .map(
-      (c) => `
-      <article class="conflict-card">
-        <p class="finding-statement">${esc(c.statement)}</p>
-        <p class="finding-note" style="margin-top:0;">${esc(c.explanation)}</p>
-        <div class="conflict-grid">
-          <div>
-            <div class="quote-block">"${esc(c.side_a.quote)}"</div>
-            <div class="finding-source">${renderSourceAnchor(c.side_a.source)}</div>
-          </div>
-          <div>
-            <div class="quote-block">"${esc(c.side_b.quote)}"</div>
-            <div class="finding-source">${renderSourceAnchor(c.side_b.source)}</div>
-          </div>
-        </div>
-      </article>
-    `
-    )
-    .join("");
-
-  // 4. Kaynaklar (yalnızca temiz kaynak adı + gizli link; tarihsizse 'Bilinmiyor' gürültüsü yok)
-  const bib = rep?.bibliography || [];
-  if (bib.length === 0) {
-    els.reportBibliography.innerHTML = `<li>${isEn ? "No sources recorded." : "Kaynak kaydedilmedi."}</li>`;
-  } else {
-    els.reportBibliography.innerHTML = bib
-      .map((b) => {
-        const datePart = b.published_date ? ` <span class="bib-date">· ${esc(b.published_date)}</span>` : "";
-        return `<li>${renderSourceAnchor(b)}${datePart}</li>`;
-      })
-      .join("");
-  }
-
-  // 5. Denetim Detayları ve Alt Sorular
-  const auditChunks = [];
-  if ((m.question || "").trim() !== (rep?.display_title || "").trim()) {
-    auditChunks.push(`
-      <div>
-        <div class="audit-subhead">Tam Soru</div>
-        <p class="finding-text" style="font-size:0.88rem;">${esc(m.question)}</p>
+function renderHome() {
+  const d = state.draft;
+  const options = d.options || {};
+  const presets = state.config?.presets || [];
+  const onboarding = state.config && (!state.config.has_llm_key || !state.config.has_tavily_key)
+    ? card(tr("İlk araştırmanı başlat","Start your first research"),`<img class="onboarding-logo" src="/static/logo.svg" alt="" width="48" height="48"><ol><li>${tr("Hazır bir soruyu seçerek Demo modunu dene.","Try Demo with a sample question.")}</li>
+      <li><a href="#/settings">${tr("Canlı araştırma bağlantılarını ayarla","Set up live research connections")}</a>
+      ${tr(" ve bağlantıları test et."," and test the connections.")}</li></ol>`) : "";
+  main.innerHTML = `<h1>${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
+    <form class="card" id="research" novalidate>
+      <label for="question">${tr("Araştırma sorusu", "Research question")}</label>
+      <textarea id="question" name="question" maxlength="2000" aria-describedby="question-info form-error" placeholder="${tr("Örneğin Anıtkabir nasıl inşa edildi?", "For example, how was Anıtkabir built?")}">${h(d.question)}</textarea>
+      <div class="row between muted" id="question-info"><span id="question-type"></span><span id="question-count"></span></div>
+      <p id="form-error" class="bad" role="alert" hidden></p>
+      <div class="row">
+        ${select("mode", tr("Mod", "Mode"), [["live",tr("Canlı Web","Live Web")],["demo","Demo"]], d.mode)}
+        ${select("depth", tr("Derinlik", "Depth"), [["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]], d.depth)}
+        ${select("language", tr("Dil", "Language"), [["tr","Türkçe"],["en","English"]], d.language)}
       </div>
-    `);
-  }
-  const sqs = rep?.sub_questions || [];
-  if (sqs.length > 0) {
-    const sqRows = sqs
-      .map((sq) => {
-        const cls =
-          sq.status === "answered"
-            ? "pill-answered"
-            : sq.status === "conflicting"
-              ? "pill-conflict"
-              : sq.status === "partially_answered"
-                ? "pill-demo"
-                : "";
-        return `<li class="sq-item"><span class="pill ${cls}">${esc(sq.status_label)}</span><span>${esc(sq.text)}</span></li>`;
-      })
-      .join("");
-    auditChunks.push(`<div><div class="audit-subhead">Alt Sorular</div><ul class="sq-list">${sqRows}</ul></div>`);
-  }
-  const lims = rep?.limitations || [];
-  if (lims.length > 0) {
-    const limRows = lims
-      .map(
-        (l) =>
-          `<li class="sq-item"><span class="pill">${esc(l.verdict_label)}</span><span><strong>${esc(l.statement)}</strong> — ${esc(l.rationale)}</span></li>`
-      )
-      .join("");
-    auditChunks.push(`<div><div class="audit-subhead">Sınırlılıklar ve Elenen İddialar</div><ul class="lim-list">${limRows}</ul></div>`);
-  }
-  if (bib.length > 0) {
-    const jumps = bib
-      .map(
-        (b) =>
-          `<button type="button" class="jump-btn" data-jump-src="${esc(b.source_id)}">[${esc(b.source_id)}] ${esc(b.short_label)}</button>`
-      )
-      .join("");
-    auditChunks.push(`<div><div class="audit-subhead">Kaynak Kartlarına Git</div><div class="source-jump-row">${jumps}</div></div>`);
-  }
-  els.auditBody.innerHTML = auditChunks.join("");
-  els.auditDetails.open = false;
-
-  els.auditBody.querySelectorAll("[data-jump-src]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      jumpToSourceCard(btn.dataset.jumpSrc);
-    });
-  });
-
-  // Sekme 2: Kaynak Kartları
-  const sources = bundle.sources || [];
-  if (sources.length === 0) {
-    els.sourceCards.innerHTML = `<div class="source-card"><p class="finding-note" style="margin:0;">Bu çalışmada kaydedilmiş kaynak bulunmuyor.</p></div>`;
-  } else {
-    els.sourceCards.innerHTML = sources
-      .map((s) => {
-        const openLink =
-          s.has_external_url && s.url
-            ? `<a class="source-link" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">Kaynağı Aç</a>`
-            : `<span class="pill pill-demo">Kurmaca</span>`;
-        const excerptsHtml = (s.excerpts || [])
-          .map((ch) => `<div class="quote-block">${esc(ch.excerpt_text)}</div>`)
-          .join("");
-        const dupNote = s.duplicate_of_source_id
-          ? `<p class="finding-note">Bu kaynak ${esc(s.duplicate_of_source_id)} ile aynı içeriğe sahiptir.</p>`
-          : "";
-        return `
-          <article class="source-card" id="source-card-${esc(s.source_id)}">
-            <div class="source-card-top">
-              <div>
-                <h3 class="source-card-title">[${esc(s.source_id)}] ${esc(s.display_label)}</h3>
-                <div class="source-card-meta">
-                  ${esc(s.source_type_label)} · Yayın: ${esc(s.published_date_label)} · Uygunluk: ${s.relevance_score} · Güvenilirlik: ${s.credibility_score}
-                </div>
-              </div>
-              <div>${openLink}</div>
-            </div>
-            ${dupNote}
-            ${excerptsHtml}
-          </article>
-        `;
-      })
-      .join("");
-  }
-
-  const provs = bundle.provenance || [];
-  els.sectionProvenance.classList.toggle("hidden", provs.length === 0);
-  if (provs.length > 0) {
-    els.claimSelect.innerHTML = provs
-      .map((p) => `<option value="${esc(p.claim_id)}">${esc(p.claim_id)}: ${esc(p.statement)}</option>`)
-      .join("");
-    renderProvenanceDetail(provs[0].claim_id);
-  }
-
-  // Sekme 3: Süreç
-  const durStr = m.duration_ms >= 1000 ? `${(m.duration_ms / 1000).toFixed(1)} sn` : `${m.duration_ms} ms`;
-  els.processStats.innerHTML = `
-    <div class="stat-card"><div class="stat-label">Durum</div><div class="stat-value">${esc(m.status_label)}</div></div>
-    <div class="stat-card"><div class="stat-label">Kaynak</div><div class="stat-value">${m.source_count}</div></div>
-    <div class="stat-card"><div class="stat-label">Arama</div><div class="stat-value">${m.search_calls}</div></div>
-    <div class="stat-card"><div class="stat-label">Süre</div><div class="stat-value">${esc(durStr)}</div></div>
-  `;
-
-  const followups = (bundle.search_rounds || []).filter((sr) => sr.round_no > 1);
-  els.processFollowups.innerHTML = followups
-    .map(
-      (fu) =>
-        `<div class="finding-card" style="margin-bottom:16px;"><div class="finding-statement" style="margin-bottom:4px;">2. Tur Takip Araması</div><div class="finding-note" style="margin:0;">Sorgu: <strong>${esc(fu.query)}</strong>${fu.trigger_reason ? ` · ${esc(fu.trigger_reason)}` : ""}</div></div>`
-    )
-    .join("");
-
-  els.processTimeline.innerHTML = (bundle.events || [])
-    .map(
-      (ev) => `
-      <li class="timeline-item">
-        <div class="timeline-head">
-          <span>${esc(ev.node_label)}</span>
-          <span class="timeline-sub">Tur ${ev.round_no} · ${ev.duration_ms} ms</span>
+      <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
+        <div class="grid">
+          ${select("source_priority", tr("Kaynak önceliği", "Source priority"), [["balanced",tr("Dengeli","Balanced")],["official",tr("Resmî","Official")],["academic",tr("Akademik","Academic")]], options.source_priority || "balanced")}
+          <label>${tr("Başlangıç tarihi","Start date")}<input type="date" name="start_date" value="${h(options.start_date)}"></label>
+          <label>${tr("Bitiş tarihi","End date")}<input type="date" name="end_date" value="${h(options.end_date)}"></label>
+          <label>${tr("Hariç tutulacak alan adları","Excluded domains")}<input name="excluded_domains" value="${h(options.excluded_domains?.join(", "))}" placeholder="example.org"></label>
         </div>
-        <p class="timeline-msg">${esc(ev.message)}</p>
-      </li>
-    `
-    )
-    .join("");
-
-  setActiveTab("report");
-  setView("report");
-  renderHistory();
+        <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
+      </details>
+      <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
+    </form>
+    <section class="card"><h2>${tr("Örnek sorular", "Sample questions")}</h2><div class="grid">
+      ${presets.map(p => `<button type="button" class="sample" data-preset="${h(p.key)}">${h(tr(p.label,p.label_en))}</button>`).join("")}
+    </div></section>
+    <section class="card"><h2>${tr("Son araştırmalar", "Recent research")}</h2><div id="recent-runs"></div></section>`;
+  updateQuestion();
+  renderRecent();
+  void estimate();
 }
 
-function jumpToSourceCard(sourceId) {
-  setActiveTab("sources");
-  const target = document.getElementById(`source-card-${sourceId}`);
+function updateQuestion() {
+  document.querySelector("#question-count").textContent = Array.from(state.draft.question).length + "/2000";
+  document.querySelector("#question-type").textContent = questionType(state.draft.question);
+}
+
+function renderRecent() {
+  const el = document.querySelector("#recent-runs");
+  if (el) el.innerHTML = state.runs.slice(0, 5).map(item =>
+    `<p><a href="${runLink(item.run_id)}">${h(item.display_title)}</a> · ${modeName(item.mode)}</p>`,
+  ).join("") || `<p class="muted">${tr("Henüz kayıt yok.", "No records yet.")}</p>`;
+}
+
+async function estimate() {
+  const target = document.querySelector("#estimate");
   if (!target) return;
-  document.querySelectorAll(".source-card.is-highlighted").forEach((c) => c.classList.remove("is-highlighted"));
-  target.classList.add("is-highlighted");
-  target.scrollIntoView({ behavior: "smooth", block: "center" });
-}
-
-async function fetchRuns() {
-  const res = await fetch("/api/runs");
-  if (!res.ok) return;
-  const data = await res.json();
-  state.runs = data.runs || [];
-  renderHistory();
-}
-
-async function loadRun(runId) {
-  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
-  if (!res.ok) return;
-  const bundle = await res.json();
-  renderBundle(bundle);
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}
-
-async function deleteRun(runId) {
-  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
-  if (!res.ok) return;
-  state.runs = state.runs.filter((r) => r.run_id !== runId);
-  if (state.activeBundle?.metadata?.run_id === runId) {
-    state.activeBundle = null;
-    setView("composer");
+  const params = new URLSearchParams({mode: state.draft.mode, depth: state.draft.depth});
+  try {
+    const data = await api("/api/research/estimate?" + params);
+    if (state.draft.mode !== params.get("mode") || state.draft.depth !== params.get("depth")) return;
+    target.textContent = `${tr("Tahmin", "Estimate")} · ${data.seconds.join("–")} ${tr("sn", "s")} · ${data.usd == null ? tr("maliyet bilinmiyor", "cost unknown") : "$" + data.usd.toFixed(4)}`;
+  } catch {
+    target.textContent = tr("Tahmin alınamadı.", "Estimate unavailable.");
   }
+}
+
+async function refreshRuns() {
+  try {
+    state.runs = (await api("/api/runs")).runs;
+    renderHistory();
+    renderRecent();
+  } catch (error) { announce(error.message); }
+}
+
+function showError(error) {
+  main.innerHTML = `<div class="card"><p class="bad" role="alert">${h(error.message)}</p><a href="#/">${tr("Ana sayfa","Home")}</a></div>`;
+}
+
+async function navigate() {
+  const here = route();
+  const revision = ++state.revision;
+  state.route = here;
+  document.title = name();
+  document.documentElement.lang = state.draft.language;
+  document.querySelector("#skip-link").textContent = tr("İçeriğe geç", "Skip to content");
   renderHistory();
-}
-
-async function clearAllRuns() {
-  const res = await fetch("/api/runs", { method: "DELETE" });
-  if (!res.ok) return;
-  state.runs = [];
-  state.activeBundle = null;
-  setView("composer");
-  renderHistory();
-}
-
-function appendOrUpdateLiveStep(ev) {
-  const key = `${ev.node_name}_${ev.round_no}`;
-  let li = els.liveSteps.querySelector(`[data-step-key="${key}"]`);
-  if (!li) {
-    li = document.createElement("li");
-    li.className = "live-step";
-    li.dataset.stepKey = key;
-    li.innerHTML = `
-      <span class="live-step-dot"></span>
-      <div>
-        <div class="live-step-title"></div>
-        <div class="live-step-msg"></div>
-      </div>
-    `;
-    els.liveSteps.appendChild(li);
+  if (here === "/") {
+    renderHome();
+  } else if (here === "/settings") {
+    main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><p role="status">${tr("Yükleniyor…","Loading…")}</p>`;
+    try {
+      const [settings, catalog] = await Promise.all([
+        api("/api/settings"),
+        api("/api/llm/models").catch(() => ({models: [], auto: null, error: "unavailable"})),
+      ]);
+      if (revision === state.revision) renderSettings(settings, catalog);
+    } catch (error) { if (revision === state.revision) showError(error); }
+  } else {
+    const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process))?$/);
+    if (!match) return showError(new Error(tr("Sayfa bulunamadı.", "Page not found.")));
+    const id = decodeURIComponent(match[1]);
+    try {
+      state.run = await api("/api/runs/" + encodeURIComponent(id));
+      if (revision !== state.revision) return;
+      if (state.run.job) {
+        state.pollDeadline = Date.now() + 360000;
+        showProgress(state.run.job);
+        if (["running", "stopping"].includes(state.run.job.status)) pollRun(id, revision);
+      } else showRun(state.run, match[2] || "report");
+    } catch (error) { if (revision === state.revision) showError(error); }
   }
-  li.classList.toggle("is-done", ev.status === "finish" || ev.status === "decision");
-  li.classList.toggle("is-error", ev.status === "error");
-  li.querySelector(".live-step-title").textContent = `${ev.node_label} · Tur ${ev.round_no}`;
-  li.querySelector(".live-step-msg").textContent = ev.message;
+  main.focus({preventScroll: true});
 }
 
-async function handleResearchSubmit(ev) {
-  ev.preventDefault();
-  if (state.isRunning) return;
+function card(title, body) {
+  return `<section class="card"><h2>${title}</h2>${body}</section>`;
+}
 
-  const question = els.questionInput.value.trim();
-  els.formError.classList.add("hidden");
+function citation(bundle, id, claim = null) {
+  const source = bundle.sources.find(s => s.source_id === id);
+  if (!source) return h(id);
+  const findings = bundle.report?.findings || [];
+  const evidence = claim?.citation_ids.includes(id) ? claim : findings.find(f => f.citation_ids.includes(id));
+  const quote = evidence?.quotes?.find(q => q.source_id === id)?.quote ||
+    (evidence?.source?.source_id === id ? evidence.primary_quote : null);
+  const tooltip = quote || tr("Bu atıf için alıntı yok.", "No excerpt for this citation.");
+  return `<span class="citation"><a href="${runLink(bundle.metadata.run_id,"sources")}?source=${encodeURIComponent(id)}" aria-label="${h(source.display_label + ". " + tooltip)}">${h(id)}</a>
+    <span class="citation-tip" aria-hidden="true"><strong>${h(source.display_label)}</strong><br>${h(tooltip)}</span></span>`;
+}
 
-  if (question.length < 10) {
-    els.formError.textContent = "Lütfen en az 10 karakter uzunluğunda bir araştırma sorusu yazın.";
-    els.formError.classList.remove("hidden");
-    return;
+function cited(text, bundle) {
+  const safe = h(text);
+  return safe.replace(/\[(S\d+)\]/g, (_, id, offset) => {
+    const prefix = safe.slice(Math.max(0, offset - 650),offset).toLocaleLowerCase(locale());
+    const finding = bundle.report?.findings.find(item => item.citation_ids.includes(id) &&
+      prefix.includes(h(item.statement.trim().replace(/[.!?]+$/,"")).toLocaleLowerCase(locale())));
+    return citation(bundle,id,finding);
+  });
+}
+function citations(ids, bundle, claim) {
+  return (ids || []).map(id => citation(bundle,id,claim)).join(" ");
+}
+function followButton(question, label) {
+  return `<button type="button" data-follow="${h(question)}">${h(label)}</button>`;
+}
+const empty = (t, e) => `<p class="muted">${tr(t,e)}</p>`;
+const statusKind = value => ({supported:"good", answered:"good", insufficient:"warn", partially_answered:"warn", conflicting:"warn", irrelevant:"bad", contradicted:"bad"}[value] || "");
+const qualityName = value => ({
+  high:tr("Yüksek","High"), needs_improvement:tr("Geliştirme gerekli","Needs improvement"),
+  insufficient_evidence:tr("Kanıt yetersiz","Insufficient evidence"),
+}[value] || value || "—");
+const qualityLabels = {
+  answered_sub_question_ratio:["Alt soru kapsamı","Subquestion coverage"], supported_finding_count:["Destekli bulgular","Supported findings"],
+  trusted_source_ratio:["Güvenilir kaynak oranı","Trusted source ratio"], social_sources_used:["Sosyal kaynak kullanımı","Social sources used"],
+  local_fallback_used:["Yedek motor","Local fallback"], coverage_points:["Kapsam","Coverage"], finding_points:["Bulgular","Findings"],
+  trusted_source_points:["Kaynak niteliği","Source quality"], source_integrity_points:["Kanıt bütünlüğü","Evidence integrity"],
+  engine_points:["Motor","Engine"], score_cap_adjustment:["Puan sınırı","Score cap"],
+};
+const engineName = value => ({evren:"EVREN",demo:"Demo",local_fallback:tr("Yerel motor","Local fallback")}[value] || "—");
+const money = value => value == null ? "—" : "$" + Number(value).toFixed(5);
+function qualityList(breakdown) {
+  return `<dl class="quality-detail">${Object.entries(breakdown || {}).map(([key,value]) =>
+    `<div><dt>${h(qualityLabels[key] ? tr(...qualityLabels[key]) : key)}</dt><dd>${h(key.endsWith("_ratio") ? Math.round(value*100)+"%" : value)}</dd></div>`,
+  ).join("")}</dl>`;
+}
+
+function renderReport(bundle) {
+  const r = bundle.report || {};
+  const facts = (r.key_facts || []).map(f => `<tr><th scope="row">${h(f.label)}</th><td>${h(f.value)}</td>
+    <td>${new Set(f.source_ids.map(id => bundle.sources.find(s=>s.source_id===id)?.duplicate_of_source_id || id)).size} · ${citations(f.source_ids,bundle)}</td></tr>`).join("");
+  const timeline = (r.timeline || []).map(item => `<li><strong>${h(item.date)}</strong> · ${h(item.event)} ${citations(item.source_ids,bundle)}</li>`).join("");
+  const findings = r.findings || [];
+  const questions = (r.sub_questions || []).map(sq => `<details>
+    <summary>${h(sq.text)} ${tag(sq.status_label,statusKind(sq.status))}</summary>
+    ${findings.filter(f => f.sq_id === sq.sq_id).map(f => `<p>${f.language_note ? tag(f.language_note,"warn") : cited(f.statement,bundle)} ${citations(f.citation_ids,bundle,f)}</p>
+      <blockquote>${h(f.primary_quote)}</blockquote>`).join("") || empty("Destekli bulgu yok.","No supported findings.")}
+    ${followButton(sq.text,tr("Derinleştir","Investigate further"))}
+    </details>`).join("");
+  const conflicts = (r.conflicts || []).map(c => `<article><h3>${h(c.statement)}</h3><p>${h(c.explanation)}</p>
+    <div class="split">${[c.side_a,c.side_b].map(side=>`<blockquote>${h(side.quote)} ${citation(bundle,side.source_id)}</blockquote>`).join("")}</div></article>`).join("");
+  const limitations = (r.limitations || []).map(l => `<li>${tag(l.verdict_label,statusKind(l.verdict))} ${h(l.statement)} · ${h(l.rationale)}</li>`).join("");
+  const excluded = bundle.sources.filter(s=>s.exclusion_reason).map(s => `<li>${h(s.display_label)} · ${h(reasonLabel(s.exclusion_reason))}</li>`).join("");
+  const bibliography = (r.bibliography || []).map(b => `<li>${b.url ? `<a href="${h(b.url)}" target="_blank" rel="noopener noreferrer">${h(b.display_label)}</a>` : h(b.display_label)}
+    ${b.published_date ? " · " + h(b.published_date) : ""}</li>`).join("");
+  const links = (items) => `<ul class="suggestions">${(items || []).map(item =>
+    `<li>${followButton(item.value,item.value)} ${citations(item.source_ids,bundle)}</li>`).join("")}</ul>`;
+  return [
+    card(tr("Kısa yanıt","Short answer"), `<p>${cited(r.short_answer,bundle)}</p>`),
+    ...(facts ? [card(tr("Temel bilgiler","Key facts"), `<div class="table-wrap"><table><thead><tr><th>${tr("Bilgi","Fact")}</th><th>${tr("Değer","Value")}</th><th>${tr("Kaynaklar","Sources")}</th></tr></thead><tbody>${facts}</tbody></table></div>`)] : []),
+    ...(timeline ? [card(tr("Zaman çizelgesi","Timeline"), `<ol class="timeline">${timeline}</ol>`)] : []),
+    card(tr("Alt sorular","Subquestions"), questions || empty("Alt soru yok.","No subquestions.")),
+    card(tr("Çelişen kaynaklar","Conflicting sources"), conflicts || empty("Çelişki bulunmadı.","No conflicts found.")),
+    card(tr("Sınırlılıklar ve kaynakça","Limitations and bibliography"),
+      (limitations ? `<ul>${limitations}</ul>` : empty("Sınırlılık kaydedilmedi.","No limitations recorded.")) +
+      (excluded ? `<details><summary>${tr("Elenen kaynaklar","Excluded sources")}</summary><ul>${excluded}</ul></details>` : "") +
+      (bibliography ? `<ol>${bibliography}</ol><button type="button" data-copy="apa">${tr("APA biçiminde kopyala","Copy as APA")}</button>` : empty("Kaynakça boş.","Bibliography is empty."))),
+    card(tr("Araştırmaya devam et","Continue research"), `<form id="follow-question"><label>${tr("Takip sorusu","Follow-up question")}
+      <input name="question" minlength="10" maxlength="2000" required></label><button class="primary">${tr("Araştır","Research")}</button></form>
+      ${r.follow_up_questions?.length ? `<h3>${tr("Önerilen sorular","Suggested questions")}</h3>${links(r.follow_up_questions)}` : ""}
+      ${r.related_topics?.length ? `<h3>${tr("İlgili konular","Related topics")}</h3>${links(r.related_topics)}` : ""}`),
+    ...(bundle.children?.length ? [card(tr("Bu rapordan türeyen araştırmalar","Research derived from this report"),
+      `<ul>${bundle.children.map(child=>`<li><a href="${runLink(child.run_id)}">${h(child.question)}</a></li>`).join("")}</ul>`)] : []),
+  ].join("");
+}
+
+function showRun(bundle, tab = "report") {
+  state.run = bundle;
+  const m = bundle.metadata;
+  const report = bundle.report;
+  document.title = m.display_title + " · " + name();
+  const base = "/api/runs/" + encodeURIComponent(m.run_id) + "/export/";
+  const download = (ext, label) => bundle.persisted
+    ? `<a class="button" href="${base + ext}">${label}</a>`
+    : `<button type="button" disabled>${label}</button>`;
+  const tabs = [["report","Rapor","Report"],["sources","Kaynaklar","Sources"],["evidence","Kanıt zinciri","Evidence chain"],["process","Süreç ve kalite","Process and quality"]];
+  const fallback = m.used_local_fallback ? `<p class="warn alert" role="status"><strong>${tr("Sınırlı kalite","Limited quality")}</strong> ·
+    ${h(m.fallback_reason)} <button type="button" data-rerun="model">${tr("Model ile yeniden çalıştır","Rerun with model")}</button></p>` : "";
+  const budget = ["budget_exhausted","timeout"].includes(m.error_type);
+  const failure = m.error_message ? `<div class="${budget ? "warn" : "bad"} alert" role="alert">
+    <strong>${budget ? tr("Bütçe doldu veya süre aşıldı. Elde edilen bulgular gösteriliyor.","Budget or time limit reached. Available findings are shown.") :
+      tr("Araştırma tamamlanamadı.","Research could not complete.")}</strong>
+    <details><summary>${tr("Ayrıntılar","Details")}</summary>${h(m.error_message)}</details>
+    ${m.llm_engine==="evren" ? `<a href="#/settings">${tr("Bağlantı ve bütçe ayarları","Connection and budget settings")}</a>` : ""}
+    <button type="button" data-rerun="same">${tr("Tekrar dene","Try again")}</button></div>` : "";
+  const noSources = !m.source_count && !m.error_message ? `<p class="warn alert">${tr("Kaynak bulunamadı. Soruyu genişleterek tekrar dene.","No sources found. Try broadening the question.")}</p>` : "";
+  const score = report?.quality_score;
+  main.innerHTML = `<div class="report-header"><div>
+    <h1>${h(m.display_title)}</h1><p class="muted">${h(m.question)}</p>
+    ${m.parent_run_id ? `<a href="${runLink(m.parent_run_id)}">${tr("Üst araştırma","Parent research")}</a>` : ""}
+    <div class="row">${[modeName(m.mode), m.source_count+" "+tr("kaynak","sources"), (m.round_count || 0)+" "+tr("tur","rounds"),
+      engineName(m.llm_engine), (m.total_tokens ?? "—")+" token", money(m.estimated_cost_usd)].map(v=>tag(v)).join("")}</div>
+    </div><aside class="quality-header"><div class="score-ring" style="--score:${Math.min(100,Math.max(0,Number(score)||0))}%" role="img" aria-label="${tr("Kalite puanı","Quality score")}: ${score ?? "—"}">
+    <strong>${score ?? "—"}</strong><small>/100</small></div><p>${h(m.status === "failed" ? tr("Değerlendirilmedi","Not assessed") : qualityName(report?.research_quality))}</p>
+    <details><summary>${tr("Puan kalemleri","Score breakdown")}</summary>${qualityList(report?.quality_breakdown)}</details></aside></div>
+    ${fallback}${failure}${noSources}
+    ${!bundle.persisted ? `<p class="warn alert" role="alert">${h(bundle.persist_error || tr("Rapor kaydedilemedi.","Could not save the report."))}
+      <button type="button" data-retry-save>${tr("Yeniden kaydet","Retry save")}</button></p>` : ""}
+    <nav class="row report-nav" aria-label="${tr("Rapor bölümleri","Report sections")}">${tabs.map(([key,t,e])=>
+      `<a class="button" href="${runLink(m.run_id,key==="report"?"":key)}" ${key===tab?'aria-current="page"':""}>${tr(t,e)}</a>`,
+    ).join("")}<span class="nav-gap"></span>${download("pdf","PDF")}${download("md","Markdown")}
+    <button type="button" data-copy="report" ${bundle.persisted ? "" : "disabled"}>${tr("Kopyala","Copy")}</button>
+    ${bundle.persisted ? `<button type="button" data-delete-run="${h(m.run_id)}">${tr("Sil","Delete")}</button>` : ""}</nav>
+    <div id="report-panel"></div>`;
+  const panel = document.querySelector("#report-panel");
+  if (tab === "report") panel.innerHTML = renderReport(bundle);
+  else if (tab === "sources" && typeof renderSources === "function") renderSources(bundle, panel);
+  else if (tab === "evidence" && typeof renderEvidence === "function") renderEvidence(bundle, panel);
+  else if (tab === "process" && typeof renderProcess === "function") renderProcess(bundle, panel);
+}
+
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    announce(tr("Panoya kopyalandı.","Copied to clipboard."));
+  } catch { announce(tr("Panoya erişilemedi.","Clipboard access unavailable.")); }
+}
+
+function launchChild(question, model = false, same = false) {
+  const bundle = state.run;
+  const m = bundle.metadata;
+  void startResearch({
+    question:question.slice(0,2000), mode:model?"live":m.mode, depth:same?m.depth:"standard",
+    language:m.language, parent_run_id:bundle.persisted?m.run_id:null, require_model:model,
+  });
+}
+
+document.addEventListener("click", async event => {
+  const follow = event.target.closest("[data-follow]");
+  const rerun = event.target.closest("[data-rerun]");
+  const copy = event.target.closest("[data-copy]");
+  if (follow) launchChild(follow.dataset.follow);
+  if (rerun) launchChild(state.run.metadata.question, rerun.dataset.rerun==="model", true);
+  if (copy?.dataset.copy === "apa") {
+    const items = state.run.report.bibliography || [];
+    void copyText(items.map(b=>`${b.author || b.publisher || b.short_label || b.display_label}. (${b.published_date?.slice(0,4) || tr("t.y.","n.d.")}). ${b.clean_title || b.display_label}.${b.url?" "+b.url:""}`).join("\n"));
   }
+  if (copy?.dataset.copy === "report") {
+    try {
+      const result = await fetch("/api/runs/" + encodeURIComponent(state.run.metadata.run_id) + "/export/md");
+      if (!result.ok) throw new Error();
+      await copyText(await result.text());
+    } catch { announce(tr("Rapor kopyalanamadı.","Could not copy the report.")); }
+  }
+});
+document.addEventListener("submit", event => {
+  if (event.target.id !== "follow-question") return;
+  event.preventDefault();
+  launchChild(new FormData(event.target).get("question").trim());
+});
 
-  state.isRunning = true;
-  els.submitBtn.disabled = true;
-  els.runningQuestion.textContent = question;
-  els.liveSteps.innerHTML = "";
-  setView("running");
+document.addEventListener("input", event => {
+  if (event.target.id === "history-search") {
+    state.filter = event.target.value;
+    renderHistory();
+  }
+  if (event.target.id === "question") {
+    state.draft.question = event.target.value;
+    state.preset = null;
+    updateQuestion();
+  }
+});
 
+document.addEventListener("change", event => {
+  const form = event.target.closest("#research");
+  if (!form) return;
+  const input = event.target;
+  if (["mode","depth","language"].includes(input.name)) {
+    state.draft[input.name] = input.value;
+    if (input.name === "language") {
+      document.documentElement.lang = input.value;
+      const preset = state.config?.presets.find(p => p.key === state.preset);
+      if (preset) state.draft.question = preset["question_" + input.value];
+      renderSidebar();
+      renderHome();
+      document.querySelector('[name="language"]').focus();
+    } else void estimate();
+  } else {
+    state.advancedOpen = true;
+    const options = state.draft.options ||= {};
+    options[input.name] = input.name === "excluded_domains" ? input.value.split(/[\s,]+/).filter(Boolean) : input.value || null;
+  }
+});
+
+document.addEventListener("click", event => {
+  if (event.target.closest("#skip-link")) {
+    event.preventDefault();
+    main.focus();
+  }
+  const preset = state.config?.presets.find(p => p.key === event.target.closest("[data-preset]")?.dataset.preset);
+  if (!preset) return;
+  state.preset = preset.key;
+  state.draft.question = preset["question_" + state.draft.language];
+  state.draft.mode = "demo";
+  renderHome();
+  document.querySelector("#question").focus();
+});
+
+const agents = [
+  ["planner","Planlayıcı","Planner"], ["researcher","Araştırmacı","Researcher"],
+  ["analyst","Analist","Analyst"], ["verifier","Denetçi","Verifier"],
+  ["reporter","Raportör","Reporter"], ["quality_gate","Kalite denetimi","Quality gate"],
+];
+const eventStatus = (status) => ({
+  start: tr("Çalışıyor","Running"), finish: tr("Tamamlandı","Complete"), error: tr("Hata","Error"),
+  decision: tr("Karar","Decision"), info: tr("Bilgi","Information"),
+}[status] || tr("Bekliyor","Pending"));
+const reasons = {
+  blocked_domain:["Engellenen alan adı","Blocked domain"], out_of_date_range:["Tarih aralığı dışında","Outside date range"],
+  social_context_only:["Yalnızca sosyal bağlam","Social context only"], personal_reviews:["Kişisel yorum","Personal review"],
+  off_topic:["Konu dışı","Off topic"], off_topic_profile_or_guide:["İlgisiz profil veya rehber","Unrelated profile or guide"],
+  inaccessible:["Erişilemedi","Inaccessible"], duplicate:["Kopya","Duplicate"], accepted:["Kabul edildi","Accepted"],
+};
+const reasonLabel = key => reasons[key] ? tr(...reasons[key]) : key;
+let clockTimer;
+function showProgress(job) {
+  const events = job.events || [];
+  document.title = tr("Araştırılıyor…","Researching…") + " · " + name();
+  const active = ["running", "stopping"].includes(job.status);
+  const modelCalls = Math.max(0, ...events.map(item => item.model_calls || 0));
+  const searches = Math.max(0, ...events.filter(e => e.summary?.startsWith("search:")).map(e => Number(e.summary.slice(7))));
+  const focusedStop = document.activeElement?.matches("[data-stop]");
+  main.innerHTML = `<h1>${tr("Araştırılıyor…","Researching…")}</h1><p>${h(job.question)}</p>
+    ${job.reconnecting ? `<p role="status" class="warn alert">${tr("Bağlantı koptu. Yeniden bağlanılıyor…","Connection lost. Reconnecting…")}</p>` : ""}
+    ${!active ? `<p class="warn alert" role="status">${h(job.message || tr("Araştırma durduruldu.", "Research stopped."))} <a href="#/">${tr("Tekrar dene","Try again")}</a></p>` : ""}
+    <div class="card row between"><span>${tr("Model çağrıları","Model calls")}: ${modelCalls} · ${tr("Arama","Searches")}: ${searches} · <span id="elapsed"></span></span>
+    ${active && job.run_id ? `<button data-stop="${h(job.run_id)}" ${job.status === "stopping" ? "disabled" : ""}>${job.status === "stopping" ? tr("Durduruluyor…","Stopping…") : tr("Durdur","Stop")}</button>` : ""}</div>
+    <div class="split"><section class="card"><h2>${tr("Ajan adımları","Agent steps")}</h2>
+    <ol>${agents.map(([key,t,e]) => {
+      const step = events.filter(x => x.node_name === key && x.status !== "info").at(-1);
+      return `<li><strong>${tr(t,e)}</strong> ${tag(eventStatus(step?.status), step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : "")}
+      ${step ? `<p><small>${h(step.message)} · ${step.duration_ms} ms ${step.summary ? " · " + h(step.summary) : ""}</small></p>` : ""}</li>`;
+    }).join("")}</ol></section>
+    <section class="card"><h2>${tr("Canlı günlük","Live log")}</h2><ol class="activity" aria-label="${tr("Araştırma olayları","Research events")}">
+    ${events.slice(-40).reverse().map(e => `<li>${h(e.node_label)} · ${h(e.message)} ${e.summary ? " · " + h(reasonLabel(e.summary)) : ""}</li>`).join("")}</ol></section></div>`;
+  if (focusedStop) main.querySelector("[data-stop]")?.focus({preventScroll:true});
+  clearInterval(clockTimer);
+  const started = job.started || state.started || Date.now();
+  const tick = () => {
+    const el = document.querySelector("#elapsed");
+    if (!el) return clearInterval(clockTimer);
+    el.textContent = Math.floor((Date.now() - started)/1000) + " s";
+  };
+  tick();
+  if (active) clockTimer = setInterval(tick, 1000);
+}
+
+function pollRun(id, revision) {
+  setTimeout(async () => {
+    if (revision !== state.revision || state.streaming === id) return;
+    try {
+      const bundle = await api("/api/runs/" + encodeURIComponent(id));
+      if (revision !== state.revision) return;
+      if (bundle.job) {
+        showProgress(bundle.job);
+        if (["running", "stopping"].includes(bundle.job.status)) pollRun(id, revision);
+      } else {
+        state.run = bundle;
+        showRun(bundle, route().split("/")[3] || "report");
+        void refreshRuns();
+      }
+    } catch (error) {
+      if (revision !== state.revision) return;
+      announce(tr("Bağlantı bekleniyor.", "Waiting for connection."));
+      if (state.pollDeadline > Date.now()) pollRun(id, revision);
+      else showError(error);
+    }
+  }, 1200);
+}
+
+async function startResearch(draft) {
+  if (state.launching) return;
+  state.launching = true;
+  state.started = Date.now();
+  const job = {question: draft.question, status:"running", events:[]};
+  let done = false;
+  showProgress(job);
+  main.focus({preventScroll:true});
   try {
     const response = await fetch("/api/research/stream", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        question,
-        mode: state.form.mode,
-        depth: state.form.depth,
-        language: state.form.language,
-      }),
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(draft),
     });
-
     if (!response.ok) {
-      let msg = "Araştırma başlatılamadı.";
-      try {
-        const errBody = await response.json();
-        if (errBody?.detail) msg = errBody.detail;
-      } catch {
-        // yoksay
-      }
-      setView("composer");
-      els.formError.textContent = msg;
-      els.formError.classList.remove("hidden");
-      return;
+      const error = await response.json();
+      throw new Error(typeof error.detail === "string" ? error.detail : tr("Seçenekleri ve alanları kontrol edin.","Check the options and fields."));
     }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
-    let finalBundle = null;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-
-      for (const chunk of parts) {
-        const line = chunk
-          .split("\n")
-          .find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        const payload = JSON.parse(line.slice(5).trim());
-        if (payload.type === "event") {
-          appendOrUpdateLiveStep(payload);
-        } else if (payload.type === "complete") {
-          finalBundle = payload.data;
-        } else if (payload.type === "error") {
-          throw new Error(payload.message || "Araştırma sırasında hata oluştu.");
+    while (!done) {
+      const update = await reader.read();
+      if (update.done) break;
+      buffer += update.value;
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      for (const frame of frames) {
+        if (!frame.startsWith("data:")) continue;
+        const event = JSON.parse(frame.slice(5));
+        if (event.type === "started") {
+          job.run_id = event.run_id;
+          state.streaming = event.run_id;
+          history.pushState(null, "", runLink(event.run_id));
+          state.route = route();
+        } else if (event.type === "event") {
+          job.events.push(event);
+        } else if (event.type === "complete") {
+          done = true;
+          state.run = event.data;
+          if (route() === "/run/" + job.run_id) showRun(event.data, "report");
+          void refreshRuns();
+        } else if (event.type === "cancelled" || event.type === "error") {
+          done = true;
+          job.status = event.type === "error" ? "failed" : "cancelled";
+          job.message = event.message;
+          if (route() === "/run/" + job.run_id) showProgress(job);
         }
       }
+      if (!done && (!job.run_id || route() === "/run/" + job.run_id)) showProgress(job);
     }
-
-    if (finalBundle) {
-      await fetchRuns();
-      renderBundle(finalBundle);
-    } else {
-      setView("composer");
+    if (!done) throw new Error(tr("Akış tamamlanmadan kapandı.", "The stream ended early."));
+    await reader.cancel().catch(() => {});
+  } catch (error) {
+    if (job.run_id && route() === "/run/" + job.run_id) {
+      showProgress({...job, reconnecting:true});
+      state.pollDeadline = Date.now() + 360000;
+      pollRun(job.run_id, state.revision);
+    } else if (!job.run_id) {
+      renderHome();
+      const alert = document.querySelector("#form-error");
+      alert.hidden = false;
+      alert.textContent = error.message;
+      document.querySelector("#question")?.focus();
     }
-  } catch (err) {
-    setView("composer");
-    els.formError.textContent = err.message || "Bağlantı hatası oluştu.";
-    els.formError.classList.remove("hidden");
   } finally {
-    state.isRunning = false;
-    els.submitBtn.disabled = false;
+    state.streaming = null;
+    state.launching = false;
   }
 }
 
-function showComposer() {
-  setView("composer");
-  renderHistory();
-  closeMobileSidebar();
-  els.questionInput.focus();
-}
+document.addEventListener("submit", event => {
+  if (event.target.id !== "research") return;
+  event.preventDefault();
+  const count = Array.from(state.draft.question.trim().replace(/\s+/g," ")).length;
+  if (count < 10 || count > 2000) {
+    const alert = document.querySelector("#form-error");
+    alert.hidden = false;
+    alert.textContent = tr("Soru 10–2000 karakter olmalıdır.", "The question must be 10–2,000 characters.");
+    document.querySelector("#question").focus();
+    return;
+  }
+  void startResearch({...state.draft, preset_key:state.draft.mode === "demo" ? state.preset : null});
+});
 
-function bindEvents() {
-  els.brandHomeBtn.addEventListener("click", showComposer);
-  els.newResearchBtn.addEventListener("click", showComposer);
-  els.mobileNewBtn.addEventListener("click", showComposer);
+document.addEventListener("click", async event => {
+  const stop = event.target.closest("[data-stop]");
+  if (!stop) return;
+  stop.disabled = true;
+  try {
+    await api("/api/runs/" + encodeURIComponent(stop.dataset.stop) + "/cancel", {method:"POST"});
+    announce(tr("Durdurma istendi.", "Stop requested."));
+  } catch (error) { announce(error.message); stop.disabled = false; }
+});
 
-  els.openSidebarBtn.addEventListener("click", () => {
-    els.sidebar.classList.add("is-open");
-    els.backdrop.classList.remove("hidden");
-  });
-  els.closeSidebarBtn.addEventListener("click", closeMobileSidebar);
-  els.backdrop.addEventListener("click", closeMobileSidebar);
-
-  els.historySearch.addEventListener("input", renderHistory);
-  els.clearHistoryBtn.addEventListener("click", clearAllRuns);
-  els.researchForm.addEventListener("submit", handleResearchSubmit);
-
-  els.questionInput.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
-      ev.preventDefault();
-      els.researchForm.requestSubmit();
-    }
-  });
-
-  document.querySelectorAll(".seg-group").forEach((group) => {
-    const key = group.dataset.control;
-    group.querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.form[key] = btn.dataset.value;
-        syncSegmentedControls();
-      });
-    });
-  });
-
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
-  });
-
-  els.claimSelect.addEventListener("change", () => {
-    renderProvenanceDetail(els.claimSelect.value);
-  });
-}
-
+window.addEventListener("hashchange", navigate);
 async function init() {
-  bindEvents();
-  const cfgRes = await fetch("/api/config");
-  if (cfgRes.ok) {
-    state.config = await cfgRes.json();
-    state.form.mode = state.config.default_mode || "demo";
-    if (state.config.has_tavily_key) {
-      els.envStatusDot.classList.add("is-live");
-      els.envStatusText.textContent = "Canlı Web hazır";
-    } else {
-      els.envStatusDot.classList.add("is-demo");
-      els.envStatusText.textContent = "Çevrimdışı Demo";
-    }
-    renderPresets();
-    syncSegmentedControls();
-  }
-  await fetchRuns();
-  setView("composer");
+  try {
+    state.config = await api("/api/config");
+    state.draft.mode = state.config.default_mode || "demo";
+    state.draft.language = state.config.default_language || "tr";
+    state.draft.depth = state.config.default_depth || "standard";
+  } catch (error) { announce(error.message); }
+  renderSidebar();
+  await navigate();
+  void refreshRuns();
 }
 
-init();
+void init();
+
+const sourceMethods = {
+  search_snippet:["Arama özeti","Search snippet"], full_text:["Tam metin","Full text"],
+  primary_record:["Birincil kayıt","Primary record"], inaccessible:["Erişilemedi","Inaccessible"],
+};
+const sourceTypes = {
+  official_institution:["Resmî kurum","Official institution"], academic_peer_reviewed:["Akademik","Academic"],
+  encyclopedia:["Ansiklopedi","Encyclopedia"], research_org_report:["Araştırma kuruluşu","Research organization"],
+  corporate_primary_data:["Kurumsal veri","Corporate primary data"], trusted_secondary_analysis:["İkincil analiz","Secondary analysis"],
+  news_blog_opinion:["Haber veya görüş","News or opinion"], video_social_media:["Video veya sosyal medya","Video or social media"],
+};
+const sourceType = source => sourceTypes[source.source_type] ? tr(...sourceTypes[source.source_type]) : source.source_type_label;
+const usageType = source => source.exclusion_reason ? "excluded" : source.linked_claim_ids?.length ? "evidence" : "context";
+const useLabels = {evidence:["Kanıt","Evidence"], context:["Yalnızca bağlam","Context only"], excluded:["Elendi","Excluded"]};
+
+function renderSources(bundle, panel) {
+  const types = [...new Set(bundle.sources.map(s=>s.source_type))];
+  const selected = new URLSearchParams(route().split("?")[1]).get("source");
+  panel.innerHTML = `<div class="card"><h2>${tr("Kaynaklar","Sources")}</h2>
+    <form id="source-filters" class="row">
+    ${select("usage",tr("Kullanım","Use"),[["",tr("Tümü","All")],...Object.entries(useLabels).map(([key,label])=>[key,tr(...label)])],"")}
+    ${select("type",tr("Tür","Type"),[["",tr("Tümü","All")],...types.map(type=>[type,sourceType(bundle.sources.find(s=>s.source_type===type))])],"")}
+    ${select("order",tr("Sırala","Sort"),[["id",tr("Kaynak no","Source ID")],["relevance_score",tr("İlgililik","Relevance")],["credibility_score",tr("Güven","Credibility")]],"id")}
+    </form></div>
+    <div class="split source-layout"><section class="card table-wrap" id="source-table"></section><section class="card" id="source-detail"></section></div>`;
+  const filters = panel.querySelector("#source-filters");
+  filters.addEventListener("change", ()=>fillSourceRows(bundle));
+  fillSourceRows(bundle);
+  showSource(bundle, bundle.sources.find(s=>s.source_id===selected) || bundle.sources[0]);
+}
+
+function meter(value, label) {
+  const percent = Math.round(Math.min(1,Math.max(0,Number(value) || 0))*100);
+  return `<meter min="0" max="100" value="${percent}" aria-label="${h(label)}"></meter> <small>${percent}%</small>`;
+}
+
+function fillSourceRows(bundle) {
+  const form = new FormData(document.querySelector("#source-filters"));
+  const usage = form.get("usage"), type = form.get("type"), order = form.get("order");
+  const rows = bundle.sources.filter(s=>(!usage || usageType(s)===usage) && (!type || s.source_type===type));
+  rows.sort((a,b)=>order==="id"? a.source_id.localeCompare(b.source_id,undefined,{numeric:true}) : b[order]-a[order]);
+  document.querySelector("#source-table").innerHTML = rows.length ? `<table><thead><tr>
+    ${[
+      ["No","ID"],["Başlık ve alan adı","Title and domain"],["Tür","Type"],["Erişim","Access"],
+      ["İlgililik","Relevance"],["Güven","Credibility"],["Kullanım","Use"],
+    ].map(([t,e])=>`<th scope="col">${tr(t,e)}</th>`).join("")}</tr></thead><tbody>
+    ${rows.map(s => {
+      const use = usageType(s);
+      const label = use==="evidence" ? s.linked_claim_ids.length + " " + tr("iddiada kanıt","claims linked") :
+        use==="excluded"?tr(...useLabels[use])+": "+reasonLabel(s.exclusion_reason):tr(...useLabels[use]);
+      const method = sourceMethods[s.retrieval_method];
+      return `<tr><td>${h(s.source_id)}</td><td><button type="button" data-source="${h(s.source_id)}">${h(s.display_label)}</button><small>${h(s.domain)}</small></td>
+        <td>${h(sourceType(s))}</td><td>${h(method ? tr(...method):s.retrieval_method)}</td>
+        <td>${meter(s.relevance_score,tr("İlgililik","Relevance"))}</td>
+        <td>${meter(s.credibility_score,tr("Güven","Credibility"))}</td><td>${tag(label,use==="excluded"?"bad":use==="evidence"?"good":"warn")}</td></tr>`;
+    }).join("")}</tbody></table>` : empty("Eşleşen kaynak yok.","No matching sources.");
+}
+
+function highlightExcerpts(text, quotes) {
+  const ranges = [];
+  for (const quote of quotes) {
+    const index = text.indexOf(quote);
+    if (quote && index >= 0) ranges.push([index,index+quote.length]);
+  }
+  let start = 0, result = "";
+  for (const [a,b] of ranges.sort((x,y)=>x[0]-y[0] || y[1]-x[1])) {
+    if (a < start) continue;
+    result += h(text.slice(start,a)) + "<mark>" + h(text.slice(a,b)) + "</mark>";
+    start = b;
+  }
+  return result+h(text.slice(start));
+}
+
+function showSource(bundle, source, focus = false) {
+  const pane = document.querySelector("#source-detail");
+  if (!pane) return;
+  if (!source) {
+    pane.innerHTML = empty("Kayıtlı kaynak yok.","No sources recorded.");
+    return;
+  }
+  const quotes = bundle.provenance.flatMap(claim=>claim.evidence_items.filter(e=>e.source_id===source.source_id).map(e=>e.quote));
+  const details = [
+    [tr("Yayıncı","Publisher"),source.publisher],[tr("Yayın tarihi","Publication date"),source.published_date],
+    [tr("Erişim zamanı","Retrieved"),source.retrieved_at ? new Date(source.retrieved_at).toLocaleString(locale()) : null],
+    [tr("Arama sorguları","Search queries"),source.queries?.join(" · ")],
+    [tr("İlgililik kararı","Relevance assessment"),source.relevance_assessment],
+    [tr("Güven değerlendirmesi","Credibility assessment"), sourceType(source) +
+      (source.published_date ? tr(" · yayın tarihi kayıtlı"," · publication date recorded") : tr(" · yayın tarihi bilinmiyor"," · publication date unknown"))],
+  ];
+  pane.innerHTML = `<h2 tabindex="-1">${h(source.display_label)}</h2><dl>
+    ${details.map(([label,value])=>`<dt><strong>${label}</strong></dt><dd>${h(value || "—")}</dd>`).join("")}</dl>
+    <div class="row">
+    ${source.url ? `<a class="button" href="${h(source.url)}" target="_blank" rel="noopener noreferrer">${tr("Kaynağı aç","Open source")}</a>` : ""}
+    ${source.linked_claim_ids?.length ? `<a class="button" href="${runLink(bundle.metadata.run_id,"evidence")}?source=${encodeURIComponent(source.source_id)}">${tr("Bağlı iddialar","Linked claims")}</a>` : ""}
+    </div><h3>${tr("Saklı metin","Stored text")}</h3>
+    <blockquote class="stored-text">${highlightExcerpts(source.stored_text || "",quotes) || h(tr("Metin yok.","No text."))}</blockquote>`;
+  if (focus) pane.querySelector("h2").focus();
+}
+
+document.addEventListener("click", event => {
+  const target = event.target.closest("[data-source]");
+  if (!target) return;
+  const bundle = state.run;
+  const source = bundle.sources.find(s=>s.source_id===target.dataset.source);
+  history.replaceState(null,"",runLink(bundle.metadata.run_id,"sources")+"?source="+encodeURIComponent(source.source_id));
+  showSource(bundle, source, true);
+});
+
+const decisions = {
+  supported:["Destekleniyor","Supported"], contradicted:["Çürütüldü","Contradicted"],
+  insufficient:["Kanıt yetersiz","Insufficient evidence"], conflicting:["Çelişkili","Conflicting"],
+  irrelevant:["İlgisiz","Irrelevant"],
+};
+const roles = {supporting:["Destekleyen","Supporting"], contradicting:["Karşıt","Contradicting"],
+  conflicting:["Çelişen","Conflicting"], context:["Bağlam","Context"]};
+const verdict = key => decisions[key] ? tr(...decisions[key]) : tr("Karar yok","No verdict");
+function renderEvidence(bundle, panel) {
+  const params = new URLSearchParams(route().split("?")[1]);
+  const source = params.get("source");
+  const items = bundle.provenance.filter(claim => !source || claim.evidence_items.some(e=>e.source_id===source));
+  panel.innerHTML = `<div class="split evidence-layout">
+    <section class="card"><h2>${tr("İddialar","Claims")}</h2>
+    ${source ? `<p>${h(source)} · <a href="${runLink(bundle.metadata.run_id,"evidence")}">${tr("Kaynak filtresini temizle","Clear source filter")}</a></p>` : ""}
+    <form id="claim-filters"><label>${tr("İddia ara","Search claims")}<input type="search" name="query"></label>
+      ${select("decision",tr("Karar","Verdict"),[["",tr("Tümü","All")],...Object.keys(decisions).map(key=>[key,verdict(key)])],"")}</form>
+    <div id="claim-list" class="claim-list"></div></section>
+    <section class="card" id="claim-detail"></section></div>`;
+  const filters = panel.querySelector("#claim-filters");
+  function fill() {
+    const fields = new FormData(filters);
+    const query = fields.get("query").trim().toLocaleLowerCase(locale());
+    const filtered = items.filter(c=>(!fields.get("decision") || c.final_verdict===fields.get("decision")) &&
+      c.statement.toLocaleLowerCase(locale()).includes(query));
+    document.querySelector("#claim-list").innerHTML = filtered.map(c=>`<button type="button" data-claim="${h(c.claim_id)}">
+      ${h(c.claim_id)} · ${h(c.statement)}<br>${tag(verdict(c.final_verdict),statusKind(c.final_verdict))}</button>`,
+    ).join("") || empty("Eşleşen iddia yok.","No matching claims.");
+    showClaim(bundle, filtered.find(c=>c.claim_id===params.get("claim")) || filtered[0]);
+  }
+  filters.addEventListener("input", fill);
+  filters.addEventListener("submit", event=>event.preventDefault());
+  fill();
+}
+
+function showClaim(bundle, claim, moveFocus = false) {
+  const pane = document.querySelector("#claim-detail");
+  if (!pane) return;
+  if (!claim) {
+    pane.innerHTML = empty("İncelenecek iddia yok.","No claim to inspect.");
+    return;
+  }
+  const notes = [...new Set([...(claim.round1_guardrail_notes || []), ...(claim.guardrail_notes || [])])];
+  const checks = [
+    ["Birebir alıntı","Verbatim quote",/birebir|verbatim|exact|alıntı.*eşleş/i],
+    ["Kesme sınırı","Truncation boundary",/kesil|kesme|truncat/i],
+    ["Konu uyumu","Topical relevance",/ilgisi|ilgisiz|konu|topic|dönem|period/i],
+    ["Kopya kaynak","Duplicate source",/kopya|duplicate|bağımsız|independent/i],
+    ["Tahmin ifadesi","Speculation",/tahmin|öngörü|projection|speculat/i],
+    ["Dipnot sayısı","Footnote number",/dipnot|footnote|time.?stamp/i],
+  ];
+  pane.innerHTML = `<h2 tabindex="-1">${h(claim.claim_id)} · ${h(claim.statement)}</h2><p class="muted">${h(claim.sub_question)}</p>
+    <ol class="timeline"><li><strong>${tr("İlk alıntı","Initial excerpt")}</strong> ${citation(bundle,claim.initial_source_id)}
+    <blockquote>${h(claim.initial_quote)}</blockquote></li>
+    <li><strong>${tr("1. tur kararı","Round 1 verdict")}</strong> ${h(claim.round1_verdict_label || "—")}<p>${h(claim.round1_rationale)}</p></li>
+    <li><strong>${tr("Takip sorgusu","Follow-up query")}</strong><p>${h(claim.followup_query || "—")}</p></li>
+    <li><strong>${tr("Son karar","Final verdict")}</strong> ${tag(verdict(claim.final_verdict),statusKind(claim.final_verdict))}<p>${h(claim.final_rationale)}</p>
+    ${claim.evidence_items.map(e=>`<blockquote>${tag(roles[e.role]?tr(...roles[e.role]):e.role)} ${citation(bundle,e.source_id)}<br>${h(e.quote)}</blockquote>`).join("")}</li></ol>
+    <h3>${tr("Programatik denetimler","Programmatic checks")}</h3>
+    <ul class="checks">${checks.map(([t,e,regex])=>{
+      const matching = notes.filter(note=>regex.test(note));
+      return `<li><strong>${tr(t,e)}</strong> · ${matching.length ? tag(tr("Uyarı","Warning"),"warn") : h(tr("Uyarı kaydı yok","No warning recorded"))}
+        ${matching.length ? `<ul>${matching.map(note=>`<li>${h(note)}</li>`).join("")}</ul>` : ""}</li>`;
+    }).join("")}</ul>
+    ${notes.length ? `<details><summary>${tr("Tüm denetim notları","All guardrail notes")}</summary><ul>${notes.map(note=>`<li>${h(note)}</li>`).join("")}</ul></details>` : ""}`;
+  const buttons = document.querySelectorAll("[data-claim]");
+  for (const button of buttons) button.setAttribute("aria-pressed",String(button.dataset.claim===claim.claim_id));
+  if (moveFocus) pane.querySelector("h2").focus();
+}
+
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-claim]");
+  if (!button) return;
+  const claim = state.run.provenance.find(c=>c.claim_id===button.dataset.claim);
+  const params = new URLSearchParams(route().split("?")[1]);
+  params.set("claim",claim.claim_id);
+  history.replaceState(null,"",runLink(state.run.metadata.run_id,"evidence")+"?"+params);
+  showClaim(state.run,claim,true);
+});
+
+function renderProcess(bundle, panel) {
+  const m = bundle.metadata;
+  const stats = [
+    [tr("Süre","Duration"), ((m.duration_ms || 0)/1000).toFixed(2)+" s"],
+    [tr("Model çağrısı","Model calls"),m.model_calls],
+    [tr("Arama","Searches"),m.search_calls],
+    ["Token", (m.total_tokens ?? "—") + " · " + ({
+      provider:tr("Ölçülen","Measured"),estimated:tr("Tahmini","Estimated"),mixed:tr("Karma","Mixed"),
+    }[m.token_measurement_type] || tr("Ölçülmedi","Unmeasured"))],
+    [tr("Tahmini maliyet","Estimated cost"),money(m.estimated_cost_usd)],
+    [tr("Motor","Engine"),engineName(m.llm_engine)],
+  ];
+  const quality = bundle.report?.quality_breakdown || {};
+  const caps = {coverage_points:35,finding_points:30,trusted_source_points:20,source_integrity_points:10,engine_points:5};
+  const bars = Object.entries(caps).filter(([key])=>key in quality).map(([key,max])=>
+    `<li>${tr(...qualityLabels[key])} · ${meter(quality[key]/max,tr(...qualityLabels[key]))} <strong>${quality[key]}/${max}</strong></li>`).join("");
+  const initial = bundle.events.find(e=>e.node_name==="quality_gate" && e.status==="decision");
+  const durations = agents.map(([key,t,e])=>[tr(t,e),bundle.events.filter(x=>x.node_name===key && (x.status==="finish" || x.status==="error"))
+    .reduce((sum,x)=>sum+x.duration_ms,0)]);
+  const rows = bundle.search_rounds.map(sr=>`<tr><td>${sr.round_no}</td><td>${h(sr.query)}</td>
+    <td>${h(sr.trigger_reason || (sr.round_no===1 ? tr("İlk kaynak taraması","Initial source search") : "—"))}</td>
+    <td>${sr.result_count}</td><td>${sr.accepted_count ?? "—"}</td><td>${h(sr.error_message || "—")}</td></tr>`).join("");
+  const actions = `<div class="row"><button type="button" data-rerun="same">${tr("Yeniden çalıştır","Rerun")}</button>
+    ${bundle.persisted ? `<a class="button" href="/api/runs/${encodeURIComponent(m.run_id)}/export/json">${tr("Ham JSON indir","Download raw JSON")}</a>` :
+    `<button type="button" disabled>${tr("Ham JSON indir","Download raw JSON")}</button>`}</div>`;
+  panel.innerHTML = `<div class="grid">${stats.map(([label,value])=>`<div class="card"><small>${label}</small><div><strong>${h(value)}</strong></div></div>`).join("")}</div>`+
+    card(tr("Kalite kalemleri","Quality components"), `<ul>${bars}</ul>${qualityList(quality)}
+      ${initial ? `<p class="warn alert">${tr("İlk denetim","First quality check")} · ${h(initial.summary || initial.message)}</p>` : ""}`)+
+    card(tr("Ajan süreleri","Agent durations"), `<dl class="quality-detail">${durations.map(([label,duration])=>`<div><dt>${label}</dt><dd>${duration} ms</dd></div>`).join("")}</dl>`)+
+    card(tr("Arama turları","Search rounds"), rows ? `<div class="table-wrap"><table><thead><tr>
+    ${[["Tur","Round"],["Sorgu","Query"],["Amaç","Purpose"],["Sonuç","Results"],["Kabul","Accepted"],["Hata","Error"]].map(([t,e])=>`<th>${tr(t,e)}</th>`).join("")}
+    </tr></thead><tbody>${rows}</tbody></table></div>` : empty("Arama kaydı yok.","No searches recorded."))+actions;
+}
+
+function renderSettings(settings, catalog = {models: []}) {
+  const needsTerms = settings.llm_health?.error_type === "terms_required"
+    || /şartlar|terms/i.test(String(catalog.error || ""));
+  const autoLabel = catalog.auto ? tr(`Otomatik (${catalog.auto})`, `Automatic (${catalog.auto})`) : tr("Otomatik", "Automatic");
+  const modelIds = [...new Set([...(catalog.models || []), settings.llm_model].filter(Boolean))];
+  const models = [["", autoLabel], ...modelIds.map(m => [m, m])];
+  const catalogNote = catalog.error === "missing_key"
+    ? tr("Model listesini görmek için EVREN API anahtarını kaydet.", "Save the EVREN API key to load the model list.")
+    : catalog.error ? tr("EVREN model listesi alınamadı: ", "Could not load EVREN models: ") + catalog.error
+      : tr(`EVREN'de ${modelIds.length} model bulundu.`, `${modelIds.length} EVREN models found.`);
+  const health = (service,label,masked) => `<div><h3>${label}</h3>
+    <p id="health-${service}" role="status">${h(settings[service+"_health"]?.message || (settings[service+"_health"]?.status === "ok" ?
+    tr("Bağlı","Connected") : masked ? tr("Test edilmedi","Untested") : tr("Anahtar eksik","Key missing")))}</p>
+    <label>${tr("Yeni API anahtarı","New API key")}
+    <input type="password" name="${service==="llm"?"evren":"tavily"}_api_key" autocomplete="new-password" placeholder="${h(masked || "")}"></label>
+    <button type="button" data-health="${service}">${tr("Bağlantıyı test et","Test connection")}</button>
+    ${service === "llm" && needsTerms ? `<div id="evren-terms" class="terms"><p class="warn alert">${tr(
+      "EVREN'i kullanmadan önce kullanım şartlarını okuyup onaylaman gerekiyor.",
+      "You must read and accept the EVREN terms of use before using it.")}</p>
+      <button type="button" data-terms-load>${tr("Kullanım şartlarını oku","Read the terms of use")}</button></div>` : ""}</div>`;
+  const number = (key,t,e,min,max,step=1) => `<label>${tr(t,e)}
+    <input type="number" name="${key}" value="${h(settings[key])}" min="${min}" max="${max}" step="${step}" required></label>`;
+  main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><form id="settings-form">
+    ${card(tr("Bağlantılar","Connections"),`<div class="grid">${health("llm","EVREN",settings.evren_key_mask)}
+    ${health("search","Tavily",settings.tavily_key_mask)}</div>
+    <div class="row">${select("llm_model",tr("EVREN modeli","EVREN model"),models,settings.llm_model || "")}
+    ${select("fallback_policy",tr("Yedek motor politikası","Fallback policy"),[["stop",tr("Durdur","Stop")],["continue",tr("Devam et ve uyar","Continue and warn")]],settings.fallback_policy)}</div>
+    <small>${h(catalogNote)} ${tr("Sunucu","Server")}: ${h(settings.evren_base_url || "")}</small>`)}
+    ${card(tr("Araştırma bütçesi","Research budget"),`<div class="grid">
+    ${number("max_model_calls","Model çağrısı","Model calls",1,30)}
+    ${number("max_search_calls_fast","Hızlı arama sınırı","Fast search limit",1,20)}
+    ${number("max_search_calls_standard","Standart arama sınırı","Standard search limit",1,20)}
+    ${number("total_run_timeout_sec","Toplam süre (sn)","Total time (s)",5,1800)}
+    ${number("max_results_per_query","Sorgu başına sonuç","Results per query",1,20)}
+    ${number("max_cost_usd","Maliyet tavanı (USD)","Cost limit (USD)",0,100,.0001)}</div>
+    <small>${tr("Maliyet tavanı 0 ise sınırsızdır. EVREN için yayımlanmış bir token tarifesi olmadığından maliyet ölçülmez ve tavan yalnızca tarifesi bilinen modellerde uygulanır.","A cost limit of 0 means unlimited. EVREN has no published token tariff, so cost is not measured and the limit only applies to models with a known tariff.")}</small>`)}
+    ${card(tr("Alan adları","Domains"),`<div class="grid">
+    <label>${tr("Öncelikli alanlar","Preferred domains")}<input name="preferred_domains" value="${h(settings.preferred_domains.join(", "))}"></label>
+    <label>${tr("Engellenen alanlar","Blocked domains")}<input name="excluded_domains" value="${h(settings.excluded_domains.join(", "))}"></label>
+    </div><small>${tr("Alan adlarını virgülle ayır.","Separate domain names with commas.")}</small>`)}
+    ${card(tr("Varsayılanlar","Defaults"),`<div class="row">
+    ${select("default_mode",tr("Mod","Mode"),[["auto",tr("Otomatik","Automatic")],["demo","Demo"],["live",tr("Canlı","Live")]],settings.default_mode)}
+    ${select("default_depth",tr("Derinlik","Depth"),[["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]],settings.default_depth)}
+    ${select("default_language",tr("Dil","Language"),[["tr","Türkçe"],["en","English"]],settings.default_language)}</div>`)}
+    <p role="status" id="settings-notice"></p><button type="submit" class="primary">${tr("Ayarları kaydet","Save settings")}</button>
+    </form>${card(tr("Veri yönetimi","Data management"),`<p>${tr("Veritabanı boyutu","Database size")} ·
+    ${new Intl.NumberFormat(locale()).format(settings.database_bytes)} B</p>
+    <div class="row"><a class="button" href="/api/history/export.zip">${tr("Geçmişi ZIP indir","Download history ZIP")}</a>
+    <button type="button" data-delete-all>${tr("Tüm geçmişi sil","Delete all history")}</button></div>`)}`;
+}
+
+document.addEventListener("click", async event => {
+  const load = event.target.closest("[data-terms-load]");
+  if (!load) return;
+  const box = document.querySelector("#evren-terms");
+  load.disabled = true;
+  try {
+    const terms = await api("/api/llm/terms");
+    box.innerHTML = `<div class="terms-text" tabindex="0" role="region" aria-label="${tr("EVREN kullanım şartları","EVREN terms of use")}">
+      <pre>${h(terms.content)}</pre></div>
+      <label class="check"><input type="checkbox" id="terms-confirm">
+      ${tr(`Okudum ve EVREN kullanım şartlarını (sürüm ${terms.version}) kabul ediyorum.`,
+           `I have read and accept the EVREN terms of use (version ${terms.version}).`)}</label>
+      <button type="button" class="primary" data-terms-accept="${h(terms.version)}" disabled>${tr("Şartları kabul et","Accept terms")}</button>
+      <p role="status" id="terms-status"></p>`;
+  } catch (error) {
+    box.insertAdjacentHTML("beforeend", `<p class="bad alert">${h(error.message)}</p>`);
+    load.disabled = false;
+  }
+});
+
+document.addEventListener("change", event => {
+  if (event.target.id !== "terms-confirm") return;
+  const accept = document.querySelector("[data-terms-accept]");
+  if (accept) accept.disabled = !event.target.checked;
+});
+
+document.addEventListener("click", async event => {
+  const accept = event.target.closest("[data-terms-accept]");
+  if (!accept) return;
+  const confirmed = document.querySelector("#terms-confirm")?.checked === true;
+  const status = document.querySelector("#terms-status");
+  if (!confirmed) return;
+  accept.disabled = true;
+  status.textContent = tr("Onay gönderiliyor…","Sending acceptance…");
+  try {
+    await api("/api/llm/terms/accept", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({version: Number(accept.dataset.termsAccept), confirmed: true})});
+    state.config.llm_health = await api("/api/health/llm?refresh=1");
+    renderConnections();
+    await navigate();
+  } catch (error) {
+    status.textContent = error.message;
+    accept.disabled = false;
+  }
+});
+
+document.addEventListener("submit", async event => {
+  if (event.target.id !== "settings-form") return;
+  event.preventDefault();
+  const form = event.target;
+  const data = Object.fromEntries(new FormData(form).entries());
+  for (const input of form.querySelectorAll('[type="number"]')) data[input.name] = Number(data[input.name]);
+  for (const key of ["preferred_domains","excluded_domains"]) data[key] = data[key].split(/[\s,]+/).filter(Boolean);
+  const button = form.querySelector('[type="submit"]');
+  button.disabled = true;
+  try {
+    const saved = await api("/api/settings", {method:"PUT", headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+    state.config = await api("/api/config");
+    state.draft.language = saved.default_language;
+    state.draft.mode = state.config.default_mode;
+    state.draft.depth = saved.default_depth;
+    renderSidebar();
+    await navigate();
+    const notice = document.querySelector("#settings-notice");
+    if (notice) notice.textContent = tr("Ayarlar kaydedildi.","Settings saved.");
+  } catch (error) {
+    const notice = document.querySelector("#settings-notice");
+    if (notice) notice.textContent = error.message;
+  } finally { button.disabled = false; }
+});
+
+document.addEventListener("click", async event => {
+  const check = event.target.closest("[data-health]");
+  if (!check) return;
+  const service = check.dataset.health;
+  const target = document.querySelector("#health-" + service);
+  check.disabled = true;
+  target.textContent = tr("Test ediliyor…","Testing…");
+  try {
+    const response = await api("/api/health/" + service + "?refresh=1");
+    target.textContent = response.status==="ok" ? tr("Bağlantı başarılı.","Connection succeeded.") :
+      response.message || tr("Bağlantı başarısız.","Connection failed.");
+    state.config[service+"_health"] = response;
+    renderConnections();
+  } catch (error) { target.textContent = error.message; }
+  finally { check.disabled = false; }
+});
+
+function confirmAction(title, detail) {
+  const dialog = document.querySelector("#confirmation");
+  return new Promise(resolve => {
+    dialog.innerHTML = `<form method="dialog"><h2 id="confirm-title">${h(title)}</h2>
+      <p id="confirm-detail">${h(detail)}</p><div class="row">
+      <button value="cancel" autofocus>${tr("Vazgeç","Cancel")}</button>
+      <button value="delete" class="bad">${tr("Sil","Delete")}</button></div></form>`;
+    dialog.setAttribute("aria-labelledby","confirm-title");
+    dialog.setAttribute("aria-describedby","confirm-detail");
+    dialog.returnValue = "cancel";
+    const previous = document.activeElement;
+    dialog.addEventListener("close", () => {
+      previous?.focus();
+      resolve(dialog.returnValue === "delete");
+    }, {once:true});
+    dialog.showModal();
+  });
+}
+
+document.addEventListener("click", async event => {
+  const all = event.target.closest("[data-delete-all]");
+  const single = event.target.closest("[data-delete-run]");
+  const save = event.target.closest("[data-retry-save]");
+  if (save) {
+    const id = state.run.metadata.run_id;
+    save.disabled = true;
+    try {
+      const result = await api("/api/runs/"+encodeURIComponent(id)+"/retry-save",{method:"POST"});
+      if (route().startsWith("/run/"+id)) showRun(result);
+      if (result.persisted) {
+        announce(tr("Rapor kaydedildi.","Report saved."));
+        void refreshRuns();
+      }
+    } catch (error) { announce(error.message); save.disabled = false; }
+    return;
+  }
+  if (!all && !single) return;
+  const confirmed = await confirmAction(
+    all ? tr("Tüm geçmiş silinsin mi?","Delete all history?") : tr("Araştırma silinsin mi?","Delete this research?"),
+    tr("Silinen rapor ve kanıt kayıtları geri alınamaz.","Deleted reports and evidence cannot be restored."),
+  );
+  if (!confirmed) return;
+  try {
+    await api(all ? "/api/runs" : "/api/runs/"+encodeURIComponent(single.dataset.deleteRun), {method:"DELETE"});
+    await refreshRuns();
+    announce(tr("Silindi.","Deleted."));
+    if (single) location.hash = "#/";
+    else await navigate();
+  } catch (error) {
+    const message = document.createElement("p");
+    message.className = "bad alert";
+    message.setAttribute("role","alert");
+    message.textContent = error.message;
+    main.prepend(message);
+  }
+});

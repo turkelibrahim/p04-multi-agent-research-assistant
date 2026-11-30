@@ -100,7 +100,8 @@ def test_all_twelve_report_sections_and_coherent_synthesis(app_config):
     )
     assert bundle.metadata.token_measurement_type == "estimated"
     assert (bundle.metadata.total_tokens or 0) > 0
-    assert bundle.metadata.estimated_cost_usd is not None
+    # EVREN için yayımlanmış token tarifesi olmadığından maliyet "Ölçülmedi" (None) kalır.
+    assert bundle.metadata.estimated_cost_usd is None
     md = bundle.report.report_markdown
     for heading in (
         "## Kısa Yanıt",
@@ -126,7 +127,7 @@ def test_pdf_long_title_long_url_empty_table_and_multipage(app_config):
             language=RunLanguage.TR,
             depth=ResearchDepth.FAST,
             mode=RunMode.DEMO,
-            model_name="gpt-4.1-mini",
+            model_name="glm-5.3",
             started_at="2026-11-20T10:00:00Z",
             status=RunStatus.COMPLETED,
         ),
@@ -389,3 +390,92 @@ def test_conversational_typo_prompt_rejects_classroom_noise_and_deduplicates_mir
     # Kopya makale (Bandırma) DergiPark ile birleştirildiği için kaynakçada çiftlenmemeli
     bib_pubs = [b.publisher for b in bundle.report.bibliography]
     assert "acikerisim.bandirma.edu.tr" not in bib_pubs
+
+
+def test_live_overview_leads_with_verified_definition_and_filters_unrelated_sources(app_config, repo):
+    class OverviewSearch:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query, max_results, depth):
+            self.queries.append(query)
+            return SearchResponse(
+                query=query,
+                items=[
+                    RawSearchItem(
+                        url="https://www.tripadvisor.com/anitkabir-yorumlari",
+                        title="Anıtkabir ziyaretçi yorumları",
+                        publisher="Tripadvisor",
+                        content="Anıtkabir çok etkileyici bir deneyimdi ve Ankara ziyaretinde mutlaka görün.",
+                        provider="fixture",
+                        is_mock=False,
+                        evidence_level=EvidenceLevel.SECONDARY_REPORT,
+                    ),
+                    RawSearchItem(
+                        url="https://example.gov.tr/anitkabir-tarihce",
+                        title="Anıtkabir tarihçesi",
+                        publisher="Resmî kurum",
+                        content=(
+                            "Anıtkabir, Ankara'da bulunan ve Türkiye Cumhuriyeti'nin kurucusu Mustafa Kemal Atatürk'e adanan bir anıt mezardır. "
+                            "Anıtkabir inşaatı 9 Ekim 1944'te başlamış ve 1953 yılında tamamlanmıştır. "
+                            "Anıtkabir projesini mimarlar Emin Onat ve Orhan Arda hazırlamıştır."
+                        ),
+                        provider="fixture",
+                        is_mock=False,
+                        evidence_level=EvidenceLevel.OFFICIAL_DOC,
+                    ),
+                    RawSearchItem(
+                        url="https://example.com/rapor",
+                        title="Araştırma raporu nasıl yazılır?",
+                        publisher="Yazım kılavuzu",
+                        content="Rapor düzeni ve bulgular hakkında bilgi toplamak için kaynaklar sistematik biçimde incelenir.",
+                        provider="fixture",
+                        is_mock=False,
+                        evidence_level=EvidenceLevel.SECONDARY_REPORT,
+                    ),
+                ],
+            )
+
+    class OverviewProvider(ExtractiveLiveLLMProvider):
+        def synthesize_report(self, *args, **kwargs):
+            raise AssertionError("Canlı kısa yanıt serbest metin sentezine gönderildi.")
+
+    search = OverviewSearch()
+    bundle, _, _ = execute_research_run(
+        question="Anıtkabir hakkında bilgi ver",
+        mode="live",
+        config=app_config,
+        llm_provider=OverviewProvider(),
+        search_provider=search,
+        repository=repo,
+    )
+    assert search.queries[:2] == ["Anıtkabir", "Anıtkabir yerinin seçimi konumu eski adı resmî kaynak"]
+    assert bundle.report.short_answer.startswith("Anıtkabir, Ankara")
+    assert "anıt mezar" in bundle.report.short_answer
+    assert "1944" in bundle.report.short_answer
+    assert "Emin Onat ve Orhan Arda" in bundle.report.short_answer
+    assert "çok etkileyici" not in bundle.report.short_answer
+    assert not any(chunk.source_id in {"S1", "S3"} for chunk in bundle.chunks)
+    assert not any(item.source_id == "S3" for item in bundle.report.bibliography)
+    stored = repo.load_run_bundle(bundle.metadata.run_id)
+    assert stored.metadata.llm_engine == "local_fallback"
+    assert stored.sources[0].exclusion_reason == "personal_reviews"
+    assert stored.report.quality_score == bundle.report.quality_score
+    assert stored.report.quality_breakdown["supported_finding_count"] == 3
+    assert stored.report.research_quality == "needs_improvement"
+    assert "doğrulanmış bulgu derlendi" not in stored.report.short_answer
+
+
+
+def test_cost_uses_selected_model_rate():
+    from p04_research.workflow import graph
+    from p04_research.workflow.graph import estimate_cost_usd
+
+    assert estimate_cost_usd(1_000_000, 1_000_000, "glm-5.3") is None
+    assert estimate_cost_usd(1_000_000, 1_000_000, "") is None
+    graph._MODEL_PRICES["ucretli-model"] = (2.0, 8.0)
+    try:
+        assert estimate_cost_usd(1_000_000, 1_000_000, "ucretli-model") == 10.0
+        assert estimate_cost_usd(None, 10, "ucretli-model") is None
+    finally:
+        graph._MODEL_PRICES.pop("ucretli-model")

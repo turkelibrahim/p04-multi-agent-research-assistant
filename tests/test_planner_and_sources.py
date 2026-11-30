@@ -203,3 +203,14 @@ def test_inaccessible_url_and_snippet_vs_fulltext_and_missing_date(app_config):
     if c1_ver is not None:
         assert c1_ver.independent_support_count == 1
         assert c1_ver.single_source_warning is not None
+
+
+def test_detailed_topic_removes_request_phrases():
+    from p04_research.providers.live_extractive import ExtractiveLiveLLMProvider
+    from p04_research.verification_rules import extract_topic
+
+    question = "anıtkabir hakkında bilgi ver tam detaylı"
+    assert extract_topic(question) == "Anıtkabir"
+    plan, _ = ExtractiveLiveLLMProvider().plan(question, "tr", "standard", 3)
+    assert len(plan.sub_questions) >= 5
+    assert all("detaylı" not in query.lower() for query in plan.initial_queries)

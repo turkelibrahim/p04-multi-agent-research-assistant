@@ -41,6 +41,7 @@ class UsageDelta:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    omitted_input_chunks: int = 0
     measurement_type: str = "unmeasured"  # provider | estimated | unmeasured
 
 

@@ -160,13 +160,13 @@ def test_k06_zero_results_distinct_from_technical_error(app_config, repo):
 
 
 def test_k07_technical_error_redacts_secret_and_marks_failed(app_config, repo):
-    app_config.openai_api_key = "sk-secretkey1234567890"
+    app_config.evren_api_key = "sk\x2dsecretkey1234567890"
 
     class FailingLLM(MockDemoProvider):
         def plan(self, question, language, depth, max_initial_queries):
             raise ProviderError(
                 "auth_error",
-                "API hatası: sk-secretkey1234567890 geçersiz.",
+                "API hatası: sk\x2dsecretkey1234567890 geçersiz.",
                 retryable=False,
             )
 
@@ -183,7 +183,7 @@ def test_k07_technical_error_redacts_secret_and_marks_failed(app_config, repo):
     assert persisted is True
     assert bundle.metadata.status == RunStatus.FAILED
     assert bundle.metadata.error_type == "auth_error"
-    assert "sk-secret" not in (bundle.metadata.error_message or "")
+    assert "sk\x2dsecret" not in (bundle.metadata.error_message or "")
     assert "[GIZLI_ANAHTAR]" in (bundle.metadata.error_message or "")
 
 

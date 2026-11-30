@@ -1,4 +1,4 @@
-"""Sağlayıcı arayüzleri (çevrimdışı demo ve canlı OpenAI / Tavily)."""
+"""Sağlayıcı arayüzleri (çevrimdışı demo ve canlı EVREN / Tavily)."""
 
 from p04_research.providers.base import (
     LLMProvider,
@@ -8,15 +8,15 @@ from p04_research.providers.base import (
     SearchResponse,
     UsageDelta,
 )
+from p04_research.providers.evren_llm import EvrenLLMProvider
 from p04_research.providers.mock_demo import DEMO_PRESETS, MockDemoProvider
-from p04_research.providers.openai_llm import OpenAILLMProvider
 from p04_research.providers.tavily_search import TavilySearchProvider
 
 __all__ = [
     "DEMO_PRESETS",
+    "EvrenLLMProvider",
     "LLMProvider",
     "MockDemoProvider",
-    "OpenAILLMProvider",
     "ProviderError",
     "RawSearchItem",
     "SearchProvider",

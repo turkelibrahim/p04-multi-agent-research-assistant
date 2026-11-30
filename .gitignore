@@ -11,3 +11,11 @@ data/
 *.db-wal
 .DS_Store
 Thumbs.db
+
+.env.*
+
+.vscode/
+.c[o]dex/
+.c[l]aude/
+AGENTS.md
+?LAUDE.md

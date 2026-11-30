@@ -13,6 +13,7 @@ from p04_research.models import (
     ClaimRecord,
     ConflictComparisonItem,
     EvidenceChunk,
+    EvidenceRole,
     FinalReport,
     LimitationItem,
     ReportFindingItem,
@@ -25,23 +26,34 @@ from p04_research.models import (
     RunStatus,
     SearchRoundRecord,
     SourceRecord,
+    SourceType,
     SubQuestion,
     SubQuestionStatus,
     VerdictStatus,
     VerificationRecord,
 )
 from p04_research.providers.base import LLMProvider, ProviderError, SearchProvider, UsageDelta
-from p04_research.providers.live_extractive import _build_academic_synthesis
+from p04_research.providers.live_extractive import (
+    _build_academic_synthesis,
+    _foreign_note,
+    is_overview_question,
+)
 from p04_research.providers.mock_demo import clean_question_title
+from p04_research.research_options import matches_domain
 from p04_research.verification_rules import (
+    _fold_tr_ascii,
     compute_content_fingerprint,
     enforce_verification_guardrails,
     evaluate_source_quality_and_relevance,
+    extract_topic,
+    is_review_source,
     normalize_url,
     normalize_whitespace_nfc,
     truncate_source_text,
 )
+from p04_research.workflow.finding_groups import consolidate_local_findings
 from p04_research.workflow.i18n import t, verdict_label
+from p04_research.workflow.report_items import report_items
 from p04_research.workflow.state import ResearchGraphState
 
 EventCallback = Callable[[RunEvent], None]
@@ -64,12 +76,12 @@ def _add_usage(state: ResearchGraphState, delta: UsageDelta) -> dict:
         t_tok = (t_tok or 0) + delta.total_tokens
 
     cur_type = state.get("token_measurement_type", "unmeasured")
-    if delta.measurement_type == "provider":
-        new_type = "provider"
-    elif delta.measurement_type == "estimated" and cur_type != "provider":
-        new_type = "estimated"
-    else:
-        new_type = cur_type
+    new_type = cur_type
+    if delta.measurement_type in ("provider", "estimated"):
+        if cur_type == "unmeasured":
+            new_type = delta.measurement_type
+        elif cur_type != delta.measurement_type:
+            new_type = "mixed"
 
     return {
         "model_calls_used": state["model_calls_used"] + delta.model_calls,
@@ -90,6 +102,7 @@ def _append_event(
     message: str,
     payload_summary: str = "",
     on_event: EventCallback | None = None,
+    model_calls_used: int | None = None,
 ) -> list[RunEvent]:
     ev = RunEvent(
         seq=len(events) + 1,
@@ -101,10 +114,21 @@ def _append_event(
         duration_ms=duration_ms,
         message=message,
         payload_summary=payload_summary,
+        model_calls_used=model_calls_used,
     )
     if on_event is not None:
         on_event(ev)
     return [*events, ev]
+
+
+def _input_budget_note(usage: UsageDelta, lang: str) -> str:
+    count = usage.omitted_input_chunks
+    if not count:
+        return ""
+    return (
+        f" EVREN girdi bütçesi ve kopya elemesi nedeniyle {count} kanıt parçası gönderilmedi."
+        if lang == "tr" else f" EVREN input budgeting and deduplication omitted {count} evidence excerpts."
+    )
 
 
 def _elapsed_sec(state: ResearchGraphState) -> float:
@@ -126,6 +150,12 @@ def _budget_allows_model(state: ResearchGraphState, config: AppConfig) -> tuple[
             else f"Total run timeout ({config.total_run_timeout_sec}s) reached."
         )
         return False, msg
+    if config.max_cost_usd and state["mode"] == "live" and state["token_measurement_type"] in ("provider", "mixed"):
+        from p04_research.workflow.graph import estimate_cost_usd
+
+        cost = estimate_cost_usd(state["prompt_tokens"], state["completion_tokens"], config.llm_model)
+        if cost is not None and cost >= config.max_cost_usd:
+            return False, ("Tahmini maliyet bütçesi doldu." if state["language"] == "tr" else "Estimated cost limit reached.")
     return True, ""
 
 
@@ -243,7 +273,9 @@ def make_nodes(
             if not queries:
                 queries = [state["question"][:180]]
             dur = int((time.monotonic() - t0) * 1000)
-            summary = f"{len(sub_questions)} alt soru, {len(queries)} başlangıç sorgusu: {', '.join(queries)}"
+            count_summary = (f"{len(sub_questions)} alt soru, {len(queries)} başlangıç sorgusu" if lang == "tr"
+                             else f"{len(sub_questions)} subquestions, {len(queries)} initial queries")
+            summary = f"{count_summary}: {', '.join(queries)}"
             events = _append_event(
                 events,
                 "planner",
@@ -253,6 +285,7 @@ def make_nodes(
                 dur,
                 "Araştırma planı oluşturuldu." if lang == "tr" else "Research plan generated.",
                 payload_summary=summary,
+                model_calls_used=state["model_calls_used"] + usage.model_calls,
                 on_event=on_event,
             )
             return {
@@ -354,6 +387,7 @@ def make_nodes(
                 break
 
             executed_queries.append(query)
+            provider_calls = getattr(search_provider, "requests_sent", None)
             try:
                 resp = search_provider.search(
                     query=query,
@@ -363,7 +397,17 @@ def make_nodes(
                 search_calls_used += resp.search_calls
                 round_source_ids: list[str] = []
 
-                for item in resp.items[: config.max_results_per_query]:
+                options = config.research_options
+                preferred = {
+                    "official": (".gov.tr", ".bel.tr", ".tsk.tr", ".gov"),
+                    "academic": (".edu.tr", ".edu", ".ac.uk", "dergipark.org.tr"),
+                    "balanced": (),
+                }[options.source_priority]
+                candidates = sorted(resp.items, key=lambda item: (
+                    not matches_domain(item.url, config.preferred_domains),
+                    not item.publisher.lower().endswith(preferred),
+                ))
+                for item in candidates[: config.max_results_per_query]:
                     norm_url = normalize_url(item.url)
                     if not norm_url:
                         continue
@@ -391,6 +435,28 @@ def make_nodes(
                         elif not item.is_mock and eval_info["is_accessible"]:
                             dup_of = _find_title_duplicate(item.title, excerpt)
                         sid = f"S{len(sources) + 1}"
+                        exclusion = None
+                        if state["mode"] == "live" and not item.is_mock:
+                            published = (item.published_date or "")[:10]
+                            if matches_domain(item.url, [*options.excluded_domains, *config.excluded_domains]):
+                                exclusion = "blocked_domain"
+                            elif published and (
+                                (options.start_date and published < options.start_date.isoformat())
+                                or (options.end_date and published > options.end_date.isoformat())
+                            ):
+                                exclusion = "out_of_date_range"
+                            elif eval_info["source_type"] == SourceType.VIDEO_SOCIAL_MEDIA:
+                                exclusion = "social_context_only"
+                            elif not eval_info["is_accessible"]:
+                                exclusion = "inaccessible"
+                            elif eval_info["relevance_score"] == 0:
+                                exclusion = "off_topic"
+                            elif is_overview_question(state["question"]) and is_review_source(item.url):
+                                exclusion = "personal_reviews"
+                            elif eval_info["relevance_score"] < 0.5 and re.search(
+                                r"profil|nasil yazilir|sertifika", _fold_tr_ascii(f"{item.title} {item.url}")
+                            ):
+                                exclusion = "off_topic_profile_or_guide"
                         src = SourceRecord(
                             source_id=sid,
                             url=item.url,
@@ -409,6 +475,7 @@ def make_nodes(
                             retrieved_content=excerpt if eval_info["is_accessible"] else "",
                             relevance_score=eval_info["relevance_score"],
                             relevance_assessment=eval_info["relevance_assessment"],
+                            exclusion_reason=exclusion,
                             credibility_score=eval_info["credibility_score"],
                             is_accessible=eval_info["is_accessible"],
                             content_fingerprint=fp,
@@ -428,6 +495,8 @@ def make_nodes(
                     # Erişilemeyen sayfalardan okuma parçası oluşturulmaz
                     if not src.is_accessible or not excerpt:
                         continue
+                    if src.exclusion_reason:
+                        continue
 
                     chunk_id = f"E{len(chunks) + 1}"
                     chunk = EvidenceChunk(
@@ -442,6 +511,18 @@ def make_nodes(
                     chunks.append(chunk)
                     new_chunks_count += 1
 
+                searched = [url_to_source[normalize_url(item.url)] for item in candidates
+                            if normalize_url(item.url) in url_to_source]
+                for source in searched:
+                    label = source.exclusion_reason or ("duplicate" if source.duplicate_of_source_id else "accepted")
+                    events = _append_event(
+                        events, "researcher", round_no, "info", started_at, 0, source.title,
+                        payload_summary=label, on_event=on_event,
+                    )
+                events = _append_event(
+                    events, "researcher", round_no, "info", started_at, 0, query,
+                    payload_summary=f"search:{search_calls_used}", on_event=on_event,
+                )
                 search_rounds.append(
                     SearchRoundRecord(
                         round_no=round_no,
@@ -455,7 +536,7 @@ def make_nodes(
                 )
 
             except ProviderError as exc:
-                search_calls_used += 1
+                search_calls_used += (search_provider.requests_sent - provider_calls) if provider_calls is not None else 1
                 safe_msg = redact_secrets(exc.message, secrets)
                 tech_error_type = exc.error_type
                 tech_error_msg = safe_msg
@@ -568,7 +649,13 @@ def make_nodes(
             )
             claims = list(state["claims"])
             existing_ids = {c.claim_id for c in claims}
-            existing_stmts = {normalize_whitespace_nfc(c.statement).lower() for c in claims}
+            allow_independent_duplicates = state["mode"] == "live" and (
+                getattr(llm_provider, "engine", None) == "local_fallback" or usage.measurement_type == "estimated"
+            )
+            existing_stmts = {
+                (normalize_whitespace_nfc(c.statement).lower(), c.initial_source_id if allow_independent_duplicates else "")
+                for c in claims
+            }
             valid_sq_ids = {sq.sq_id for sq in state["sub_questions"]}
             sources_by_id = {s.source_id: s for s in state["sources"]}
             chunks_by_id = {ch.chunk_id: ch for ch in state["chunks"]}
@@ -584,7 +671,8 @@ def make_nodes(
                 if ch is None or ch.source_id != raw_claim.initial_source_id:
                     continue
                 stmt_norm = normalize_whitespace_nfc(raw_claim.statement).lower()
-                if stmt_norm in existing_stmts:
+                stmt_key = (stmt_norm, raw_claim.initial_source_id if allow_independent_duplicates else "")
+                if stmt_key in existing_stmts:
                     continue
                 sq_id = raw_claim.sq_id if raw_claim.sq_id in valid_sq_ids else (
                     state["sub_questions"][0].sq_id if state["sub_questions"] else "SQ1"
@@ -603,7 +691,7 @@ def make_nodes(
                     )
                 )
                 existing_ids.add(raw_claim.claim_id)
-                existing_stmts.add(stmt_norm)
+                existing_stmts.add(stmt_key)
                 added += 1
 
             dur = int((time.monotonic() - t0) * 1000)
@@ -614,8 +702,10 @@ def make_nodes(
                 "finish",
                 started_at,
                 dur,
-                "İddia çıkarımı tamamlandı." if lang == "tr" else "Claim extraction completed.",
-                payload_summary=f"Eklenen yeni iddia: {added}, toplam iddia: {len(claims)}",
+                ("İddia çıkarımı tamamlandı." if lang == "tr" else "Claim extraction completed.")
+                + _input_budget_note(usage, lang),
+                payload_summary=f"Eklenen yeni iddia: {added}, toplam iddia: {len(claims)}" if lang == "tr" else f"New claims: {added}, total claims: {len(claims)}",
+                model_calls_used=state["model_calls_used"] + usage.model_calls,
                 on_event=on_event,
             )
             return {
@@ -741,8 +831,10 @@ def make_nodes(
                 "finish",
                 started_at,
                 dur,
-                "Kanıt denetimi tamamlandı." if lang == "tr" else "Claim verification completed.",
+                ("Kanıt denetimi tamamlandı." if lang == "tr" else "Claim verification completed.")
+                + _input_budget_note(usage, lang),
                 payload_summary=", ".join(summary_parts),
+                model_calls_used=state["model_calls_used"] + usage.model_calls,
                 on_event=on_event,
             )
             return {
@@ -817,6 +909,13 @@ def make_nodes(
         sources_by_id = {s.source_id: s for s in state["sources"]}
         claims_by_id = {c.claim_id: c for c in state["claims"]}
         final_vers = [v for v in state["verifications"] if v.is_final]
+        local_engine = state["mode"] == "live" and (
+            getattr(llm_provider, "engine", None) == "local_fallback"
+            or state["token_measurement_type"] == "estimated"
+        )
+        merged = {}
+        if local_engine:
+            final_vers, merged = consolidate_local_findings(claims_by_id, final_vers, sources_by_id, lang)
         round1_by_claim = {
             v.claim_id: v for v in state["verifications"] if v.round_no == 1
         }
@@ -834,7 +933,7 @@ def make_nodes(
             if ver.verdict == VerdictStatus.SUPPORTED:
                 cite_ids: list[str] = []
                 for ev in ver.evidence_items:
-                    if ev.source_id in sources_by_id and ev.source_id not in cite_ids:
+                    if ev.role == EvidenceRole.SUPPORTING and ev.source_id in sources_by_id and ev.source_id not in cite_ids:
                         cite_ids.append(ev.source_id)
                 if not cite_ids:
                     limitations.append(
@@ -859,6 +958,8 @@ def make_nodes(
                         causation_warning=ver.causation_warning,
                         numeric_context=ver.numeric_context,
                         single_source_warning=ver.single_source_warning,
+                        independent_support_count=ver.independent_support_count,
+                        language_note=_foreign_note(lang) if local_engine and claim.initial_quote_language != lang else None,
                     )
                 )
                 if ver.numeric_context or re.search(
@@ -961,16 +1062,17 @@ def make_nodes(
         updated_sqs = [sq.model_copy() for sq in state["sub_questions"]]
         open_questions: list[str] = []
         clean_q = clean_question_title(state["question"])
-        title = clean_q
+        title = extract_topic(state["question"]) if state["mode"] == "live" else clean_q
         short_answer = ""
         overall_assessment = ""
         usage_delta = UsageDelta(model_calls=0)
+        enriched = None
 
         fatal_msg = state["fatal_error_message"]
         fatal_type = state["fatal_error_type"]
         has_usable_evidence = len(state["chunks"]) > 0
 
-        if state["technical_search_failure"] and not has_usable_evidence:
+        if getattr(llm_provider, "stopped", False) or (state["technical_search_failure"] and not has_usable_evidence):
             final_status = RunStatus.FAILED
             short_answer = f"{t('technical_error_prefix', lang)}: {fatal_msg}"
             open_questions = [sq.text for sq in updated_sqs] or [clean_q]
@@ -982,7 +1084,7 @@ def make_nodes(
             overall_assessment = short_answer
         else:
             ok_budget, _ = _budget_allows_model(state, config)
-            can_call_llm = ok_budget and (fatal_msg is None or has_usable_evidence) and not is_retry
+            can_call_llm = state["mode"] == "demo" and ok_budget and fatal_msg is None and not is_retry
             if can_call_llm and (len(state["chunks"]) > 0 or state["mode"] == "demo"):
                 try:
                     syn_out, usage_delta = llm_provider.synthesize_report(
@@ -1017,22 +1119,23 @@ def make_nodes(
                         )
                     )
                     overall_assessment = short_answer
-                elif conflicts:
+                elif conflicts and (state["mode"] == "demo" or not supported_findings):
                     c0 = conflicts[0]
                     short_answer = (
                         f"İki bağımsız kaynak çeliştiği için kesin hüküm verilmemiştir: [{c0.side_a.source_id}] ve [{c0.side_b.source_id}] farklı sonuçlar bildirmektedir."
                         if lang == "tr"
                         else f"No definitive conclusion due to conflicting independent sources [{c0.side_a.source_id}] and [{c0.side_b.source_id}]."
                     )
-                    overall_assessment = "Kaynaklar arasındaki yöntem veya ölçüm farkı giderilmeden tekil hüküm kurulamaz."
+                    overall_assessment = short_answer
                 else:
                     short_answer, overall_assessment = _build_academic_synthesis(
                         question=state["question"],
                         language=lang,
                         sub_questions=updated_sqs,
                         claims=state["claims"],
-                        verifications=state["verifications"],
+                        verifications=final_vers,
                         sources=state["sources"],
+                        supported_only=state["mode"] == "live",
                     )
 
             # Alt soruların findings, remaining_gaps ve durumlarını kanıta göre kesinleştir
@@ -1054,8 +1157,7 @@ def make_nodes(
                     sq.status = SubQuestionStatus.CONFLICTING
                 elif not sq_sup and not has_contra:
                     # Kanıt yetersiz veya hiç iddia yoksa ASLA 'Yanıtlandı' olamaz
-                    if sq.status != SubQuestionStatus.ANSWERED or has_unanswered_gap or not state["claims"]:
-                        sq.status = SubQuestionStatus.UNANSWERED
+                    sq.status = SubQuestionStatus.UNANSWERED
                 elif sq_sup and has_unanswered_gap:
                     sq.status = SubQuestionStatus.PARTIALLY_ANSWERED
                 elif sq_sup or has_contra:
@@ -1083,7 +1185,7 @@ def make_nodes(
                     language=lang,
                     sub_questions=updated_sqs,
                     claims=state["claims"],
-                    verifications=state["verifications"],
+                    verifications=final_vers,
                     sources=state["sources"],
                 )
 
@@ -1093,6 +1195,24 @@ def make_nodes(
                 final_status = RunStatus.FAILED
             else:
                 final_status = RunStatus.COMPLETED
+
+        if state["mode"] == "live" and not fatal_msg and not is_retry and supported_findings and (
+            getattr(llm_provider, "engine", None) == "evren" and _budget_allows_model(state, config)[0]
+        ):
+            accepted = {finding.claim_id for finding in supported_findings}
+            try:
+                enriched, usage_delta = llm_provider.synthesize_report(
+                    question=state["question"], language=lang, sub_questions=updated_sqs,
+                    claims=[claim for claim in state["claims"] if claim.claim_id in accepted],
+                    verifications=[ver for ver in final_vers if ver.claim_id in accepted],
+                    sources=bib_sources,
+                )
+            except ProviderError as exc:
+                error = redact_secrets(exc.message, secrets)
+                events = _append_event(events, "reporter", state["round_no"], "error", started_at, 0,
+                                       error, on_event=on_event)
+                fatal_type, fatal_msg = exc.error_type, error
+                final_status = RunStatus.PARTIAL
 
         method_scope = (
             f"Derinlik: {state['depth']} · Taranan kaynak: {len(state['sources'])} · "
@@ -1104,6 +1224,10 @@ def make_nodes(
             title=title,
             language=RunLanguage(lang),
             short_answer=short_answer,
+            **report_items(
+                supported_findings, lang, enriched, question=state["question"],
+                sub_questions=updated_sqs, limitations=limitations,
+            ),
             research_purpose=state.get("research_purpose") or state["plan_summary"] or clean_q,
             methodology_and_scope=method_scope,
             sub_questions=updated_sqs,
@@ -1170,12 +1294,16 @@ def make_nodes(
             started_at,
             dur_node,
             "Son rapor derlendi." if lang == "tr" else "Final report compiled.",
-            payload_summary=f"Durum: {final_status.value}, Destekli: {len(supported_findings)}, Çelişki: {len(conflicts)}, Sınırlılık: {len(limitations)}",
+            payload_summary=f"Durum: {final_status.value}, Destekli: {len(supported_findings)}, Çelişki: {len(conflicts)}, Sınırlılık: {len(limitations)}" if lang == "tr" else f"Status: {final_status.value}, supported: {len(supported_findings)}, conflicts: {len(conflicts)}, limitations: {len(limitations)}",
+            model_calls_used=usage_update["model_calls_used"],
             on_event=on_event,
         )
 
         return {
             "sub_questions": updated_sqs,
+            "verifications": [
+                merged.get(ver.claim_id, ver) if ver.is_final else ver for ver in state["verifications"]
+            ],
             "report": report,
             "status": final_status.value,
             "fatal_error_type": fatal_type,
@@ -1203,12 +1331,16 @@ def make_nodes(
                 "Teknik hata nedeniyle kalite geçidi atlandı.",
                 on_event=on_event,
             )
-            return {
+            update = {
                 "quality_passed": False,
                 "research_quality": "insufficient_evidence",
                 "quality_feedback": [],
                 "events": events,
             }
+            if rep is not None:
+                rep.research_quality = "insufficient_evidence"
+                update["report"] = rep
+            return update
 
         sources_by_id = {s.source_id: s for s in state["sources"]}
         final_vers = {v.claim_id: v for v in state["verifications"] if v.is_final}
@@ -1234,7 +1366,10 @@ def make_nodes(
                 defects.append(f"{f.claim_id} kesin destekli olmadığı halde bulgularda yer alıyor.")
 
         # 4. Çelişkili kaynaklar varken özet tek yanlı hüküm vermemeli
-        if rep.conflicts and "çeliş" not in rep.short_answer.lower() and "conflict" not in rep.short_answer.lower():
+        if (
+            rep.conflicts and (state["mode"] == "demo" or not rep.supported_findings)
+            and "çeliş" not in rep.short_answer.lower() and "conflict" not in rep.short_answer.lower()
+        ):
             defects.append("Çelişen kaynaklar kısa yanıtta dengeli biçimde belirtilmedi.")
 
         # 5. Açık sorular / alt soru durumu tutarlılığı
@@ -1278,6 +1413,53 @@ def make_nodes(
             research_quality = "high"
             quality_passed = True
 
+        fallback_reason = getattr(llm_provider, "fallback_reason", None)
+        if fallback_reason:
+            if research_quality == "high":
+                research_quality = "needs_improvement"
+            defects.append(
+                ("Sınırlı kalite: yerel motor kullanıldı. " if lang == "tr" else "Limited quality: local fallback was used. ")
+                + redact_secrets(fallback_reason, secrets)
+            )
+
+        answered = {finding.sq_id for finding in rep.supported_findings}
+        coverage = len(answered & {sq.sq_id for sq in rep.sub_questions}) / max(1, len(rep.sub_questions))
+        cited = {
+            sid for finding in rep.supported_findings for sid in finding.citation_ids
+            if sid in sources_by_id
+        }
+        trusted_types = {SourceType.OFFICIAL_INSTITUTION, SourceType.ACADEMIC_PEER_REVIEWED, SourceType.ENCYCLOPEDIA}
+        trusted_ratio = sum(sources_by_id[sid].source_type in trusted_types for sid in cited) / max(1, len(cited))
+        social_count = sum(sources_by_id[sid].source_type == SourceType.VIDEO_SOCIAL_MEDIA for sid in cited)
+        overview = is_overview_question(state["question"])
+        finding_count = len(rep.supported_findings)
+        fallback_used = bool(fallback_reason) or (
+            state["mode"] == "live" and state["token_measurement_type"] == "estimated"
+        )
+        points = {
+            "coverage_points": round(35 * coverage),
+            "finding_points": round(30 * min(1, finding_count / (5 if overview else 3))),
+            "trusted_source_points": round(20 * trusted_ratio),
+            "source_integrity_points": 10 if cited and not social_count else 0,
+            "engine_points": 0 if fallback_used or not cited else 5,
+        }
+        raw_score = sum(points.values())
+        quality_limited = defects or (state["mode"] == "live" and (
+            (overview and finding_count < 5) or social_count or fallback_used or raw_score < 80
+        ))
+        if quality_limited and research_quality == "high":
+            research_quality = "needs_improvement"
+        score = min(raw_score, 79) if quality_limited else raw_score
+        rep.quality_score = score
+        rep.quality_breakdown = {
+            "answered_sub_question_ratio": round(coverage, 3),
+            "supported_finding_count": finding_count,
+            "trusted_source_ratio": round(trusted_ratio, 3),
+            "social_sources_used": social_count,
+            "local_fallback_used": int(fallback_used),
+            **points,
+            "score_cap_adjustment": score - raw_score,
+        }
         rep.research_quality = research_quality
         rep.quality_notes = defects
         from p04_research.export.markdown_export import render_report_markdown
@@ -1306,6 +1488,8 @@ def make_nodes(
             total_tokens=state["total_tokens"],
             token_measurement_type=state.get("token_measurement_type", "unmeasured"),
             research_quality=research_quality,
+            llm_engine=getattr(llm_provider, "engine", None),
+            fallback_reason=redact_secrets(fallback_reason, secrets) if fallback_reason else None,
             error_type=state["fatal_error_type"],
             error_message=state["fatal_error_message"],
         )

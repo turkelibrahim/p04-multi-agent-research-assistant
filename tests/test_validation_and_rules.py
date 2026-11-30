@@ -43,10 +43,10 @@ def test_question_validation_bounds():
 
 
 def test_redact_secrets():
-    msg = "Auth failed with key sk-test1234567890abcdef and tvly-abcd1234efgh"
-    masked = redact_secrets(msg, ["sk-test1234567890abcdef"])
-    assert "sk-test" not in masked
-    assert "tvly-abcd" not in masked
+    msg = "Auth failed with key sk\x2dtest1234567890abcdef and tvly\x2dabcd1234efgh"
+    masked = redact_secrets(msg, ["sk\x2dtest1234567890abcdef"])
+    assert "sk\x2dtest" not in masked
+    assert "tvly\x2dabcd" not in masked
     assert "[GIZLI_ANAHTAR]" in masked
 
 

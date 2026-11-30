@@ -232,3 +232,28 @@ def test_regression_c2_undefined_population_67_and_32_percent_rejected():
     )
     assert res.verdict != VerdictStatus.SUPPORTED
     assert res.verdict == VerdictStatus.INSUFFICIENT
+
+
+def test_anitkabir_architecture_uses_relevant_source_context():
+    for url, title, quote in [
+        ("https://tr.wikipedia.org/wiki/Anıtkabir", "Anıtkabir",
+         "Anıt mezar binası başta olmak üzere çeşitli yapı ve anıtların yanı sıra Barış Parkı olarak adlandırılan ağaçlık alandan oluşur."),
+        ("https://cankaya.bel.tr/anitkabir", "Anıtkabir’in Tarihi",
+         "32 x 60 metre boyutlarında ve 20 metre yüksekliğindeki Büyük Salon tören alanına açılır."),
+    ]:
+        sources, chunks = _make_source_and_chunk(url=url, title=title, text=quote)
+        sources["S1"].relevance_score = 1.0
+        claim = ClaimRecord(
+            claim_id="C1", sq_id="SQ1", statement=quote, initial_source_id="S1",
+            initial_chunk_id="E1", initial_quote=quote,
+        )
+        verdict = VerifiedClaimLLM(
+            claim_id="C1", verdict=VerdictStatus.SUPPORTED, rationale="Alıntı denetlendi.",
+            evidence_items=[VerifierEvidenceLLM(
+                source_id="S1", chunk_id="E1", quote=quote, role=EvidenceRole.SUPPORTING,
+            )],
+        )
+        result = enforce_verification_guardrails(
+            claim, verdict, 1, sources, chunks, research_question="Anıtkabir hakkında bilgi ver tam detaylı",
+        )
+        assert result.verdict == VerdictStatus.SUPPORTED

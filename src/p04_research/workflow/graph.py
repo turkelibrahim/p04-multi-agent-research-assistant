@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 from langgraph.graph import END, START, StateGraph
 
-from p04_research.config import AppConfig, validate_question
+from p04_research.config import AppConfig, redact_secrets, validate_question
 from p04_research.db.repository import ResearchRepository
 from p04_research.models import (
     ResearchDepth,
@@ -21,21 +21,27 @@ from p04_research.models import (
 )
 from p04_research.providers.base import LLMProvider, SearchProvider
 from p04_research.providers.live_extractive import ResilientLiveLLMProvider
-from p04_research.providers.mock_demo import MockDemoProvider
+from p04_research.providers.mock_demo import DEMO_PRESET_KEYS, MockDemoProvider
 from p04_research.providers.tavily_search import TavilySearchProvider
 from p04_research.workflow.nodes import EventCallback, _pick_followup_candidate, make_nodes
 from p04_research.workflow.state import ResearchGraphState
+
+# EVREN için yayımlanmış bir token tarifesi yok; maliyet bilinmediğinde "Ölçülmedi" gösterilir.
+# Ücretli bir model kullanılırsa (giriş, çıkış) USD / 1M token değerleri buraya eklenebilir.
+_MODEL_PRICES: dict[str, tuple[float, float]] = {}
 
 
 def estimate_cost_usd(
     prompt_tokens: int | None,
     completion_tokens: int | None,
+    model_name: str = "",
 ) -> float | None:
-    """gpt-4.1-mini referans tarifesine göre ($0.40/1M giriş, $1.60/1M çıkış) tahmini maliyeti hesaplar."""
-    if prompt_tokens is None or completion_tokens is None:
+    """Seçili model için tarife biliniyorsa maliyeti tahmin eder; bilinmiyorsa None döner."""
+    rates = _MODEL_PRICES.get(model_name)
+    if rates is None or prompt_tokens is None or completion_tokens is None:
         return None
-    cost = (prompt_tokens * 0.40 + completion_tokens * 1.60) / 1_000_000.0
-    return round(cost, 6)
+    input_price, output_price = rates
+    return round((prompt_tokens * input_price + completion_tokens * output_price) / 1_000_000, 6)
 
 
 def build_research_graph(
@@ -73,7 +79,10 @@ def build_research_graph(
             return "reporter"
         if state["search_calls_used"] >= config.max_search_calls_standard:
             return "reporter"
-        if state["model_calls_used"] + 3 > config.max_model_calls:
+        # 2. tur: paralel analist (2) + paralel denetçi (2) + rapor (1) çağrısına yer kalmalı
+        if state["model_calls_used"] + 5 > config.max_model_calls:
+            return "reporter"
+        if (time.monotonic() - state["started_monotonic"]) >= config.followup_deadline_sec:
             return "reporter"
         if (time.monotonic() - state["started_monotonic"]) >= max(1, config.total_run_timeout_sec - 5):
             return "reporter"
@@ -133,6 +142,10 @@ def build_research_graph(
     return graph.compile()
 
 
+def new_run_id() -> str:
+    return f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
 def execute_research_run(
     question: str,
     language: str = "tr",
@@ -144,16 +157,22 @@ def execute_research_run(
     llm_provider: LLMProvider | None = None,
     search_provider: SearchProvider | None = None,
     on_event: EventCallback | None = None,
+    preset_key: str | None = None,
+    run_id: str | None = None,
+    parent_run_id: str | None = None,
 ) -> tuple[RunBundle, bool, str | None]:
     """Soruyu doğrular, LangGraph akışını çalıştırır ve sonucu isteğe bağlı SQLite'a kaydeder."""
     cfg = config or AppConfig()
-    lang = "en" if language == "en" else "tr"
-    depth_val = "fast" if depth == "fast" else "standard"
-    mode_val = "live" if mode == "live" else "demo"
+    lang = RunLanguage(language).value
+    depth_val = ResearchDepth(depth).value
+    mode_val = RunMode(mode).value
 
     ok, cleaned_q, err_msg = validate_question(question, lang)
     if not ok:
         raise ValueError(err_msg)
+
+    if preset_key is not None and (mode_val != "demo" or preset_key not in DEMO_PRESET_KEYS):
+        raise ValueError("Geçersiz demo örneği.")
 
     idem = idempotency_key or uuid.uuid4().hex
     if repository is not None:
@@ -168,15 +187,16 @@ def execute_research_run(
 
     if llm_provider is None or search_provider is None:
         if mode_val == "demo":
-            demo = MockDemoProvider()
+            demo = MockDemoProvider(cleaned_q, preset_key)
             llm_provider = llm_provider or demo
             search_provider = search_provider or demo
         else:
             llm_provider = llm_provider or ResilientLiveLLMProvider(cfg)
             search_provider = search_provider or TavilySearchProvider(cfg)
 
-    model_label = f"{cfg.openai_model} (Demo)" if mode_val == "demo" else cfg.openai_model
-    run_id = f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    llm_label = cfg.llm_model or "EVREN (otomatik model)"
+    model_label = "Demo (çevrimdışı)" if mode_val == "demo" else llm_label
+    run_id = run_id or new_run_id()
     started_at = datetime.now(UTC).isoformat(timespec="seconds")
     t_mono = time.monotonic()
 
@@ -231,11 +251,26 @@ def execute_research_run(
     finished_at = datetime.now(UTC).isoformat(timespec="seconds")
     dur_ms = int((time.monotonic() - t_mono) * 1000)
     final_status = RunStatus(final_state["status"]) if final_state.get("status") else RunStatus.FAILED
-    est_cost = estimate_cost_usd(final_state["prompt_tokens"], final_state["completion_tokens"])
+    est_cost = None
+    resolved = getattr(llm_provider, "resolved_model", None)
+    if mode_val == "live" and callable(resolved) and resolved():
+        model_label = resolved()
+    if mode_val == "live" and final_state["token_measurement_type"] in ("provider", "estimated"):
+        est_cost = estimate_cost_usd(
+            final_state["prompt_tokens"], final_state["completion_tokens"], model_label
+        )
+
+    engine = "demo" if mode_val == "demo" else getattr(llm_provider, "engine", None)
+    if engine is None:
+        engine = "local_fallback" if final_state["token_measurement_type"] == "estimated" else "evren"
+    fallback_reason = getattr(llm_provider, "fallback_reason", None)
+    if fallback_reason:
+        fallback_reason = redact_secrets(fallback_reason, cfg.known_secrets())
 
     metadata = RunMetadata(
         run_id=run_id,
         idempotency_key=idem,
+        parent_run_id=parent_run_id,
         question=cleaned_q,
         language=RunLanguage(lang),
         depth=ResearchDepth(depth_val),
@@ -258,6 +293,8 @@ def execute_research_run(
         token_measurement_type=final_state.get("token_measurement_type", "unmeasured"),
         estimated_cost_usd=est_cost,
         research_quality=final_state.get("research_quality", "high"),
+        llm_engine=engine,
+        fallback_reason=fallback_reason,
         error_type=final_state["fatal_error_type"],
         error_message=final_state["fatal_error_message"],
     )

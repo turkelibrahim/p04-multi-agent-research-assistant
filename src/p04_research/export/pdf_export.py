@@ -20,9 +20,11 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from p04_research.export.markdown_export import (
     _format_token_summary,
     clean_report_title,
+    enriched_report_sections,
     format_source_display_name,
     is_external_web_url,
     is_statement_duplicate_of_quote,
+    report_quality_lines,
 )
 from p04_research.models import BibliographyItem, RunBundle, RunMode
 from p04_research.workflow.i18n import (
@@ -36,10 +38,19 @@ _CITE_LINK_RE = re.compile(r"\[(S\d+)\]")
 
 def _find_font_candidates() -> list[tuple[str, Path, Path | None, Path | None]]:
     windir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    mac_fonts = Path("/System/Library/Fonts/Supplemental")
     return [
         ("P04SegoeUI", windir / "segoeui.ttf", windir / "segoeuib.ttf", windir / "segoeuii.ttf"),
         ("P04Arial", windir / "arial.ttf", windir / "arialbd.ttf", windir / "ariali.ttf"),
         ("P04Calibri", windir / "calibri.ttf", windir / "calibrib.ttf", windir / "calibrii.ttf"),
+        (
+            "P04ArialMac",
+            mac_fonts / "Arial.ttf",
+            mac_fonts / "Arial Bold.ttf",
+            mac_fonts / "Arial Italic.ttf",
+        ),
+        ("P04ArialUnicodeMac", mac_fonts / "Arial Unicode.ttf", None, None),
+        ("P04ArialUnicodeLibrary", Path("/Library/Fonts/Arial Unicode.ttf"), None, None),
         (
             "P04DejaVu",
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
@@ -83,7 +94,7 @@ def register_turkish_font_family() -> str:
         return family_name
 
     raise RuntimeError(
-        "Türkçe karakterleri destekleyen TrueType yazı tipi (Segoe UI / Arial / Calibri / DejaVuSans) bulunamadı."
+        "PDF için Türkçe karakterleri destekleyen TrueType yazı tipi bulunamadı. Sisteminizde Arial, Arial Unicode veya DejaVu Sans yazı tipini etkinleştirin."
     )
 
 
@@ -202,7 +213,10 @@ def render_report_pdf_bytes(bundle: RunBundle) -> bytes:
         canvas.saveState()
         canvas.setFont(family, 7.5)
         canvas.setFillColor(colors.HexColor("#71717A"))
-        canvas.drawString(16 * mm, A4[1] - 10 * mm, short_hdr)
+        logo = Path(__file__).resolve().parents[3] / "web" / "apple-touch-icon.png"
+        if logo.is_file():
+            canvas.drawImage(str(logo), 16 * mm, A4[1] - 12 * mm, width=5 * mm, height=5 * mm, mask="auto")
+        canvas.drawString(23 * mm, A4[1] - 10 * mm, short_hdr)
         page_lbl = f"Sayfa {doc_obj.page}" if lang == "tr" else f"Page {doc_obj.page}"
         canvas.drawString(16 * mm, 9 * mm, date_short)
         canvas.drawRightString(A4[0] - 16 * mm, 9 * mm, page_lbl)
@@ -244,11 +258,18 @@ def render_report_pdf_bytes(bundle: RunBundle) -> bytes:
     if rep.error_notice:
         story.append(_p(rep.error_notice, badge_style))
 
+    for line in report_quality_lines(bundle):
+        story.append(_p(line, meta_style))
+
     valid_sids = {b.source_id for b in rep.bibliography}
 
     # 1. Kısa Yanıt
     story.append(_p("Kısa Yanıt" if lang == "tr" else "Short Answer", h2_style))
     story.append(_p_with_links(rep.short_answer, body_style, valid_sids))
+    for heading, items in enriched_report_sections(bundle):
+        if items:
+            story.append(_p(heading, h2_style))
+            story.extend(_p_with_links(item, body_style, valid_sids) for item in items)
 
     # 2. Temel Bulgular
     story.append(_p(t("report_heading_findings", lang), h2_style))
@@ -265,7 +286,10 @@ def render_report_pdf_bytes(bundle: RunBundle) -> bytes:
                 and primary_q.quote_language == lang
                 and is_statement_duplicate_of_quote(item.statement, primary_q.quote)
             )
-            if is_dup and primary_q is not None:
+            if item.language_note and primary_q is not None:
+                story.append(_p_with_links(f"• {item.language_note}{cite_suffix}", body_style, valid_sids))
+                story.append(_p(f'"{primary_q.quote}"', quote_style))
+            elif is_dup and primary_q is not None:
                 story.append(_p_with_links(f"• {primary_q.quote}{cite_suffix}", body_style, valid_sids))
             else:
                 story.append(

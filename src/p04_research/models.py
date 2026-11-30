@@ -59,6 +59,7 @@ class SourceType(StrEnum):
     CORPORATE_PRIMARY_DATA = "corporate_primary_data"
     TRUSTED_SECONDARY_ANALYSIS = "trusted_secondary_analysis"
     NEWS_BLOG_OPINION = "news_blog_opinion"
+    ENCYCLOPEDIA = "encyclopedia"
     VIDEO_SOCIAL_MEDIA = "video_social_media"
 
 
@@ -120,6 +121,7 @@ class SourceRecord(BaseModel):
     retrieved_content: str = ""
     relevance_score: float = 1.0
     relevance_assessment: str = ""
+    exclusion_reason: str | None = None
     credibility_score: float = 0.7
     is_accessible: bool = True
     content_fingerprint: str = ""
@@ -184,6 +186,7 @@ class RunEvent(BaseModel):
     duration_ms: int = 0
     message: str
     payload_summary: str = ""
+    model_calls_used: int | None = None
 
 
 class ReportFindingItem(BaseModel):
@@ -196,6 +199,8 @@ class ReportFindingItem(BaseModel):
     causation_warning: str | None = None
     numeric_context: str = ""
     single_source_warning: str | None = None
+    independent_support_count: int | None = None
+    language_note: str | None = None
 
 
 class ConflictComparisonItem(BaseModel):
@@ -239,10 +244,26 @@ class BibliographyItem(BaseModel):
     duplicate_of_source_id: str | None = None
 
 
+class SourcedFact(BaseModel):
+    label: str
+    value: str
+    source_ids: list[str] = Field(default_factory=list)
+
+
+class TimelineEntry(BaseModel):
+    date: str
+    event: str
+    source_ids: list[str] = Field(default_factory=list)
+
+
 class FinalReport(BaseModel):
     title: str
     language: RunLanguage
     short_answer: str
+    key_facts: list[SourcedFact] = Field(default_factory=list)
+    timeline: list[TimelineEntry] = Field(default_factory=list)
+    follow_up_questions: list[SourcedFact] = Field(default_factory=list)
+    related_topics: list[SourcedFact] = Field(default_factory=list)
     research_purpose: str = ""
     methodology_and_scope: str = ""
     sub_questions: list[SubQuestion] = Field(default_factory=list)
@@ -257,12 +278,15 @@ class FinalReport(BaseModel):
     report_markdown: str = ""
     error_notice: str | None = None
     research_quality: str = "high"
+    quality_score: int | None = None
+    quality_breakdown: dict[str, int | float] = Field(default_factory=dict)
     quality_notes: list[str] = Field(default_factory=list)
 
 
 class RunMetadata(BaseModel):
     run_id: str
     idempotency_key: str
+    parent_run_id: str | None = None
     question: str
     language: RunLanguage
     depth: ResearchDepth
@@ -285,6 +309,8 @@ class RunMetadata(BaseModel):
     token_measurement_type: str = "unmeasured"  # provider | estimated | unmeasured
     estimated_cost_usd: float | None = None
     research_quality: str = "high"
+    llm_engine: str | None = None
+    fallback_reason: str | None = None
     error_type: str | None = None
     error_message: str | None = None
 
@@ -381,6 +407,10 @@ class SubQuestionUpdateLLM(BaseModel):
 class ReporterSynthesisOutput(BaseModel):
     title: str
     short_answer: str
+    key_facts: list[SourcedFact] = Field(default_factory=list)
+    timeline: list[TimelineEntry] = Field(default_factory=list)
+    follow_up_questions: list[SourcedFact] = Field(default_factory=list)
+    related_topics: list[SourcedFact] = Field(default_factory=list)
     sub_question_updates: list[SubQuestionUpdateLLM] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
     limitations_summary: str | None = None

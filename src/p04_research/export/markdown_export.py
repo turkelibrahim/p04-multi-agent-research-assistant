@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 from p04_research.models import RunBundle, RunMode
 from p04_research.verification_rules import (
     clean_report_title as clean_report_title,
+)
+from p04_research.verification_rules import (
     normalize_tr_typos as normalize_tr_typos,
 )
 from p04_research.workflow.i18n import (
@@ -39,8 +41,6 @@ _PUBLISHER_BRAND_MAP: dict[str, str] = {
     "tr.wikipedia.org": "Vikipedi",
     "wikipedia.org": "Wikipedia",
     "github.com": "GitHub",
-    "openai.com": "OpenAI",
-    "anthropic.com": "Anthropic",
     "arxiv.org": "arXiv",
     "huggingface.co": "Hugging Face",
     "langchain.com": "LangChain",
@@ -81,7 +81,6 @@ _BRAND_TOKEN_CASING: dict[str, str] = {
     "ieee": "IEEE",
     "arxiv": "arXiv",
     "github": "GitHub",
-    "openai": "OpenAI",
     "langchain": "LangChain",
     "mindstudio": "MindStudio",
     "flowhunt": "FlowHunt",
@@ -253,18 +252,49 @@ def _format_token_summary(bundle: RunBundle) -> str:
     m = bundle.metadata
     lang = m.language.value
     if m.total_tokens is None:
-        return t("not_measured", lang)
-    if m.token_measurement_type == "estimated":
-        cost_part = (
-            f" (~${m.estimated_cost_usd:.5f})"
-            if m.estimated_cost_usd is not None
-            else ""
-        )
-        return f"{m.total_tokens} ({t('estimated_tag', lang)}{cost_part})"
-    cost_part = (
-        f" (${m.estimated_cost_usd:.5f})" if m.estimated_cost_usd is not None else ""
-    )
-    return f"{m.total_tokens}{cost_part}"
+        token_label = t("not_measured", lang)
+    elif m.token_measurement_type == "mixed":
+        label = "Provider usage and local estimate" if lang == "en" else "Sağlayıcı ölçümü ve yerel tahmin"
+        token_label = f"{m.total_tokens} ({label})"
+    elif m.token_measurement_type == "estimated":
+        token_label = f"{m.total_tokens} ({t('estimated_tag', lang)})"
+    else:
+        token_label = str(m.total_tokens)
+    if m.mode == RunMode.DEMO:
+        return token_label
+    cost = f"~${m.estimated_cost_usd:.6f}" if m.estimated_cost_usd is not None else t("not_measured", lang)
+    label = "Estimated cost" if lang == "en" else "Tahmini maliyet"
+    return f"{token_label} · {label}: {cost}"
+
+
+
+def report_quality_lines(bundle: RunBundle) -> list[str]:
+    report = bundle.report
+    lang = bundle.metadata.language.value
+    if report is None or report.quality_score is None:
+        return []
+    label = "Kalite puanı" if lang == "tr" else "Quality score"
+    lines = [f"{label}: {report.quality_score}/100 ({report.research_quality})"]
+    lines.extend(f"{key}: {value:g}" for key, value in report.quality_breakdown.items())
+    if bundle.metadata.llm_engine:
+        lines.append(f"{'Motor' if lang == 'tr' else 'Engine'}: {bundle.metadata.llm_engine}")
+    lines.extend(report.quality_notes)
+    return lines
+
+
+def enriched_report_sections(bundle: RunBundle) -> list[tuple[str, list[str]]]:
+    report = bundle.report
+    if not report:
+        return []
+    en = bundle.metadata.language.value == "en"
+    def cited(text: str, ids: list[str]) -> str:
+        return f"{text} " + " ".join(f"[{sid}]" for sid in ids)
+    return [
+        ("Key facts" if en else "Temel bilgiler", [cited(f"{x.label}: {x.value}", x.source_ids) for x in report.key_facts]),
+        ("Timeline" if en else "Zaman çizelgesi", [cited(f"{x.date}: {x.event}", x.source_ids) for x in report.timeline]),
+        ("Follow-up questions" if en else "Takip soruları", [cited(x.value, x.source_ids) for x in report.follow_up_questions]),
+        ("Related topics" if en else "İlgili konular", [cited(x.value, x.source_ids) for x in report.related_topics]),
+    ]
 
 
 def render_report_markdown(bundle: RunBundle) -> str:
@@ -304,11 +334,19 @@ def render_report_markdown(bundle: RunBundle) -> str:
         lines.append(f"> {rep.error_notice}")
         lines.append("")
 
+    quality_lines = report_quality_lines(bundle)
+    if quality_lines:
+        lines.extend(f"- {line}" for line in quality_lines)
+        lines.append("")
+
     # 1. Kısa Yanıt
     lines.append(f"## {'Kısa Yanıt' if lang == 'tr' else 'Short Answer'}")
     lines.append("")
     lines.append(rep.short_answer)
     lines.append("")
+    for heading, items in enriched_report_sections(bundle):
+        if items:
+            lines.extend([f"## {heading}", "", *[f"- {item}" for item in items], ""])
 
     # 2. Temel Bulgular
     lines.append(f"## {t('report_heading_findings', lang)}")
@@ -327,7 +365,9 @@ def render_report_markdown(bundle: RunBundle) -> str:
                 and primary_q.quote_language == lang
                 and is_statement_duplicate_of_quote(item.statement, primary_q.quote)
             )
-            if is_dup and primary_q is not None:
+            if item.language_note and primary_q is not None:
+                lines.extend([f"- _{item.language_note}_{cite_suffix}", f'  > "{primary_q.quote}"'])
+            elif is_dup and primary_q is not None:
                 lines.append(f"- {primary_q.quote}{cite_suffix}")
             else:
                 lines.append(f"- **{item.statement}**{cite_suffix}")

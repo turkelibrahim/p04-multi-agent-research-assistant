@@ -9,13 +9,18 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 6
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL,
     description TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    settings_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS research_runs (
@@ -285,23 +290,48 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
 
 
 def init_db(db_path: Path) -> None:
-    """Veritabanı tablolarını oluşturur ve gerekirse v2 şemasına göç uygular."""
+    """Veritabanı tablolarını oluşturur ve şemayı günceller."""
     with closing(get_connection(db_path)) as conn:
         with conn:
             conn.executescript(SCHEMA_DDL)
             _migrate_v1_to_v2(conn)
-            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_column(conn, "sources", "exclusion_reason", "TEXT")
+            _ensure_column(conn, "research_runs", "parent_run_id", "TEXT REFERENCES research_runs(run_id) ON DELETE SET NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_parent ON research_runs(parent_run_id)")
+            _ensure_column(conn, "research_runs", "quality_score", "INTEGER")
+            _ensure_column(conn, "research_runs", "llm_engine", "TEXT")
+            _ensure_column(conn, "research_runs", "fallback_reason", "TEXT")
+            conn.execute("""
+                UPDATE research_runs SET llm_engine = CASE
+                    WHEN mode = 'demo' THEN 'demo'
+                    WHEN token_measurement_type IN ('estimated', 'mixed') THEN 'local_fallback'
+                    WHEN token_measurement_type = 'provider' THEN 'legacy_provider'
+                    ELSE NULL END
+                WHERE llm_engine IS NULL AND (
+                    mode = 'demo' OR token_measurement_type IN ('estimated', 'mixed', 'provider')
+                )
+            """)
             existing = conn.execute(
                 "SELECT version FROM schema_migrations WHERE version = ?",
                 (CURRENT_SCHEMA_VERSION,),
             ).fetchone()
             if existing is None:
+                conn.execute("""
+                    UPDATE research_runs SET quality_score = (
+                        SELECT CASE WHEN json_valid(report_json) THEN
+                            CASE WHEN json_type(report_json, '$.quality_score') = 'integer'
+                                AND json_extract(report_json, '$.quality_score') BETWEEN 0 AND 100
+                            THEN json_extract(report_json, '$.quality_score') END
+                        END FROM reports WHERE reports.run_id = research_runs.run_id
+                    ) WHERE quality_score IS NULL
+                """)
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
                     (
                         CURRENT_SCHEMA_VERSION,
                         datetime.now(UTC).isoformat(),
-                        "P04 v2 şeması: kaynak kalitesi, irrelevant kararı, alt soru detayları ve kalite geçidi alanları",
+                        "P04 v6 şeması: araştırma kalite puanı",
                     ),
                 )
 

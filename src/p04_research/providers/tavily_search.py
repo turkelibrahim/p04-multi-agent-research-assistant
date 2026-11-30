@@ -35,6 +35,7 @@ class TavilySearchProvider:
     def __init__(self, config: AppConfig, http_client: httpx.Client | None = None) -> None:
         self.config = config
         self._client = http_client
+        self.requests_sent = 0
 
     def search(self, query: str, max_results: int, depth: str) -> SearchResponse:
         if not self.config.has_tavily_key():
@@ -52,13 +53,28 @@ class TavilySearchProvider:
             "include_raw_content": False,
             "include_answer": False,
         }
+        options = self.config.research_options
+        default_domains = {
+            "official": ("gov.tr", "tsk.tr", "bel.tr"),
+            "academic": ("edu.tr", "dergipark.org.tr", "ac.uk"),
+        }
+        preferred = list(dict.fromkeys([*self.config.preferred_domains, *default_domains.get(options.source_priority, ())]))
+        excluded = list(dict.fromkeys([*self.config.excluded_domains, *options.excluded_domains]))
+        if preferred:
+            payload["include_domains"] = preferred
+            payload["include_domains_mode"] = "prefer"
+        if excluded:
+            payload["exclude_domains"] = excluded
         if depth == "standard":
             payload["chunks_per_source"] = 3
 
         attempts = 0
-        max_attempts = 2
+        max_attempts = min(2, self.config.max_search_calls_for_depth(depth) - self.requests_sent)
+        if max_attempts <= 0:
+            raise ProviderError("budget_exhausted", "Arama sınırı doldu. / Search limit reached.", False)
         while attempts < max_attempts:
             attempts += 1
+            self.requests_sent += 1
             try:
                 if self._client is not None:
                     resp = self._client.post(
@@ -131,7 +147,7 @@ class TavilySearchProvider:
                         )
                     )
                 # HTTP 200 ile boş sonuç gelmesi teknik arıza DEĞİLDİR (K06).
-                return SearchResponse(query=query, items=items, search_calls=1)
+                return SearchResponse(query=query, items=items, search_calls=attempts)
 
             except httpx.TimeoutException as exc:
                 if attempts < max_attempts:

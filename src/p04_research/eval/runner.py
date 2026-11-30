@@ -22,7 +22,7 @@ from p04_research.eval.metrics import (
 from p04_research.eval.single_agent import run_single_agent_live, run_single_agent_offline
 from p04_research.models import RunBundle, SubQuestionStatus
 from p04_research.providers.base import SearchProvider, SearchResponse
-from p04_research.providers.openai_llm import OpenAILLMProvider
+from p04_research.providers.evren_llm import EvrenLLMProvider
 from p04_research.workflow.graph import execute_research_run
 
 
@@ -140,7 +140,7 @@ def run_benchmark(
     for case in BENCHMARK_CASES:
         if mode == "live":
             s_rec = run_single_agent_live(case, cfg)
-            llm = OpenAILLMProvider(cfg)
+            llm = EvrenLLMProvider(cfg)
             search = _FixedSourceOnlySearch(case)
             bundle, _, _ = execute_research_run(
                 question=case.question,
@@ -178,7 +178,7 @@ def run_benchmark(
     summary_path: Path | None = None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        model_label = cfg.openai_model if mode == "live" else "offline-deterministic-fixed-sources"
+        model_label = (cfg.llm_model or "EVREN (otomatik model)") if mode == "live" else "offline-deterministic-fixed-sources"
         summary_md = _render_summary_markdown(mode, model_label, single_m, multi_m)
         summary_path = output_dir / "eval_summary.md"
         summary_path.write_text(summary_md, encoding="utf-8")

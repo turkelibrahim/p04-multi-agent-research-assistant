@@ -145,6 +145,7 @@ SOURCE_TYPE_LABELS: dict[str, dict[SourceType, str]] = {
         SourceType.CORPORATE_PRIMARY_DATA: "Kurumsal birincil veri",
         SourceType.TRUSTED_SECONDARY_ANALYSIS: "Güvenilir ikincil analiz",
         SourceType.NEWS_BLOG_OPINION: "Haber, blog veya görüş içeriği",
+        SourceType.ENCYCLOPEDIA: "Ansiklopedi",
         SourceType.VIDEO_SOCIAL_MEDIA: "Video veya sosyal medya içeriği",
     },
     "en": {
@@ -154,6 +155,7 @@ SOURCE_TYPE_LABELS: dict[str, dict[SourceType, str]] = {
         SourceType.CORPORATE_PRIMARY_DATA: "Corporate primary data",
         SourceType.TRUSTED_SECONDARY_ANALYSIS: "Trusted secondary analysis",
         SourceType.NEWS_BLOG_OPINION: "News, blog, or opinion piece",
+        SourceType.ENCYCLOPEDIA: "Encyclopedia",
         SourceType.VIDEO_SOCIAL_MEDIA: "Video or social media content",
     },
 }
