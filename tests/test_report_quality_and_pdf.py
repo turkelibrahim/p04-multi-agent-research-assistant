@@ -479,3 +479,17 @@ def test_cost_uses_selected_model_rate():
         assert estimate_cost_usd(None, 10, "ucretli-model") is None
     finally:
         graph._MODEL_PRICES.pop("ucretli-model")
+
+
+def test_quality_label_matches_score_in_demo_mode(app_config):
+    for preset in DEMO_PRESETS:
+        bundle, _, _ = execute_research_run(preset.default_question_tr, "tr", "standard", "demo", app_config)
+        report = bundle.report
+        if report.quality_score < 80:
+            assert report.research_quality != "high", (preset.key, report.quality_score)
+
+    # Kaynak çelişkisini doğru tespit eden rapor alt soruyu ele almış sayılır, 0 puan almaz
+    conflict, _, _ = execute_research_run(DEMO_PRESETS[1].default_question_tr, "tr", "standard", "demo", app_config)
+    assert conflict.report.conflicts
+    assert conflict.report.quality_breakdown["answered_sub_question_ratio"] > 0
+    assert conflict.report.quality_score > 0

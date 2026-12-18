@@ -268,16 +268,49 @@ def _format_token_summary(bundle: RunBundle) -> str:
 
 
 
+_QUALITY_NAMES = {
+    "high": ("Yüksek", "High"),
+    "needs_improvement": ("Geliştirme gerekli", "Needs improvement"),
+    "insufficient_evidence": ("Kanıt yetersiz", "Insufficient evidence"),
+}
+_BREAKDOWN_NAMES = {
+    "answered_sub_question_ratio": ("Alt soru kapsamı", "Subquestion coverage"),
+    "supported_finding_count": ("Destekli bulgular", "Supported findings"),
+    "trusted_source_ratio": ("Güvenilir kaynak oranı", "Trusted source ratio"),
+    "social_sources_used": ("Sosyal kaynak kullanımı", "Social sources used"),
+    "local_fallback_used": ("Yedek motor", "Local fallback"),
+    "coverage_points": ("Kapsam puanı", "Coverage points"),
+    "finding_points": ("Bulgu puanı", "Finding points"),
+    "trusted_source_points": ("Kaynak niteliği puanı", "Source quality points"),
+    "source_integrity_points": ("Kanıt bütünlüğü puanı", "Evidence integrity points"),
+    "engine_points": ("Motor puanı", "Engine points"),
+    "score_cap_adjustment": ("Puan sınırı düzeltmesi", "Score cap adjustment"),
+}
+_BREAKDOWN_CAPS = {
+    "coverage_points": 35, "finding_points": 30, "trusted_source_points": 20,
+    "source_integrity_points": 10, "engine_points": 5,
+}
+_ENGINE_NAMES = {"evren": "EVREN", "demo": "Demo", "local_fallback": "Yerel motor"}
+
+
 def report_quality_lines(bundle: RunBundle) -> list[str]:
     report = bundle.report
     lang = bundle.metadata.language.value
     if report is None or report.quality_score is None:
         return []
-    label = "Kalite puanı" if lang == "tr" else "Quality score"
-    lines = [f"{label}: {report.quality_score}/100 ({report.research_quality})"]
-    lines.extend(f"{key}: {value:g}" for key, value in report.quality_breakdown.items())
+    tr = lang == "tr"
+    label = "Kalite puanı" if tr else "Quality score"
+    quality = _QUALITY_NAMES.get(report.research_quality, (report.research_quality,) * 2)[0 if tr else 1]
+    lines = [f"{label}: {report.quality_score}/100 ({quality})"]
+    for key, value in report.quality_breakdown.items():
+        name = _BREAKDOWN_NAMES.get(key, (key, key))[0 if tr else 1]
+        shown = f"{round(value * 100)}%" if key.endswith("_ratio") else f"{value:g}"
+        if key.endswith("_points") and key in _BREAKDOWN_CAPS:
+            shown = f"{value:g}/{_BREAKDOWN_CAPS[key]}"
+        lines.append(f"{name}: {shown}")
     if bundle.metadata.llm_engine:
-        lines.append(f"{'Motor' if lang == 'tr' else 'Engine'}: {bundle.metadata.llm_engine}")
+        engine = _ENGINE_NAMES.get(bundle.metadata.llm_engine, bundle.metadata.llm_engine)
+        lines.append(f"{'Motor' if tr else 'Engine'}: {engine}")
     lines.extend(report.quality_notes)
     return lines
 

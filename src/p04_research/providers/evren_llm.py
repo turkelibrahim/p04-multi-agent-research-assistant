@@ -28,6 +28,7 @@ from p04_research.models import (
     SourceRecord,
     SubQuestion,
     VerificationRecord,
+    VerifiedClaimLLM,
     VerifierOutput,
 )
 from p04_research.providers.base import ProviderError, UsageDelta
@@ -660,13 +661,18 @@ class EvrenLLMProvider:
 
         def job(batch: list[ClaimRecord]):
             def run():
+                ids = [c.claim_id for c in batch]
+                body: dict = {"question": question, "round_no": round_no}
+                if ids:
+                    # Bazı EVREN modelleri gruptaki ilk iddiada durur; beklenen kimlikleri açıkça say
+                    body["instruction"] = (
+                        f"Return exactly {len(ids)} verifications, one per claim_id: {', '.join(ids)}. "
+                        "Never skip one; use 'insufficient' when evidence is weak."
+                    )
+                body["claims"] = [c.model_dump(exclude={"initial_quote"}) for c in batch]
                 payload, omitted = self._bounded_evidence_payload(
                     system,
-                    {
-                        "question": question,
-                        "round_no": round_no,
-                        "claims": [c.model_dump(exclude={"initial_quote"}) for c in batch],
-                    },
+                    body,
                     sources,
                     chunks,
                     {claim.initial_chunk_id for claim in batch},
@@ -682,7 +688,25 @@ class EvrenLLMProvider:
         else:
             batches = [claims]
         results = self._run_parallel([job(batch) for batch in batches])
-        verifications = [v for result, _ in results for v in result.verifications]
+        wanted = {c.claim_id for c in claims}
+        verdicts: dict[str, VerifiedClaimLLM] = {}
+        for result, _ in results:
+            for v in result.verifications:
+                if v.claim_id in wanted:
+                    verdicts.setdefault(v.claim_id, v)
+        # Bazı modeller gruptaki iddiaların yalnızca bir kısmına karar döndürür; eksikleri bir kez yeniden sor
+        missing = [c for c in claims if c.claim_id not in verdicts]
+        if missing and self._requests_sent < self.config.max_model_calls:
+            try:
+                retry_result, retry_usage = job(missing)()
+            except ProviderError:
+                retry_result = None
+            if retry_result is not None:
+                results.append((retry_result, retry_usage))
+                for v in retry_result.verifications:
+                    if v.claim_id in wanted:
+                        verdicts.setdefault(v.claim_id, v)
+        verifications = [verdicts[c.claim_id] for c in claims if c.claim_id in verdicts]
         return VerifierOutput(verifications=verifications), self._merge_usage([usage for _, usage in results])
 
     def synthesize_report(

@@ -436,12 +436,15 @@ const reasonLabel = key => reasons[key] ? tr(...reasons[key]) : key;
 let clockTimer;
 function showProgress(job) {
   const events = job.events || [];
-  document.title = tr("Araştırılıyor…","Researching…") + " · " + name();
   const active = ["running", "stopping"].includes(job.status);
+  const heading = active ? tr("Araştırılıyor…","Researching…")
+    : job.status === "failed" ? tr("Araştırma tamamlanamadı","Research did not finish")
+    : tr("Araştırma durduruldu","Research stopped");
+  document.title = heading + " · " + name();
   const modelCalls = Math.max(0, ...events.map(item => item.model_calls || 0));
   const searches = Math.max(0, ...events.filter(e => e.summary?.startsWith("search:")).map(e => Number(e.summary.slice(7))));
   const focusedStop = document.activeElement?.matches("[data-stop]");
-  main.innerHTML = `<h1>${tr("Araştırılıyor…","Researching…")}</h1><p>${h(job.question)}</p>
+  main.innerHTML = `<h1>${heading}</h1><p>${h(job.question)}</p>
     ${job.reconnecting ? `<p role="status" class="warn alert">${tr("Bağlantı koptu. Yeniden bağlanılıyor…","Connection lost. Reconnecting…")}</p>` : ""}
     ${!active ? `<p class="warn alert" role="status">${h(job.message || tr("Araştırma durduruldu.", "Research stopped."))} <a href="#/">${tr("Tekrar dene","Try again")}</a></p>` : ""}
     <div class="card row between"><span>${tr("Model çağrıları","Model calls")}: ${modelCalls} · ${tr("Arama","Searches")}: ${searches} · <span id="elapsed"></span></span>
@@ -449,7 +452,9 @@ function showProgress(job) {
     <div class="split"><section class="card"><h2>${tr("Ajan adımları","Agent steps")}</h2>
     <ol>${agents.map(([key,t,e]) => {
       const step = events.filter(x => x.node_name === key && x.status !== "info").at(-1);
-      return `<li><strong>${tr(t,e)}</strong> ${tag(eventStatus(step?.status), step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : "")}
+      // Durdurulan koşumda yarıda kalan adım "Çalışıyor" olarak kalmasın
+      const label = !active && step?.status === "start" ? tr("Yarıda kaldı","Interrupted") : eventStatus(step?.status);
+      return `<li><strong>${tr(t,e)}</strong> ${tag(label, step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : "")}
       ${step ? `<p><small>${h(step.message)} · ${step.duration_ms} ms ${step.summary ? " · " + h(step.summary) : ""}</small></p>` : ""}</li>`;
     }).join("")}</ol></section>
     <section class="card"><h2>${tr("Canlı günlük","Live log")}</h2><ol class="activity" aria-label="${tr("Araştırma olayları","Research events")}">
@@ -809,7 +814,8 @@ function renderProcess(bundle, panel) {
     ${bundle.persisted ? `<a class="button" href="/api/runs/${encodeURIComponent(m.run_id)}/export/json">${tr("Ham JSON indir","Download raw JSON")}</a>` :
     `<button type="button" disabled>${tr("Ham JSON indir","Download raw JSON")}</button>`}</div>`;
   panel.innerHTML = `<div class="grid">${stats.map(([label,value])=>`<div class="card"><small>${label}</small><div><strong>${h(value)}</strong></div></div>`).join("")}</div>`+
-    card(tr("Kalite kalemleri","Quality components"), `<ul>${bars}</ul>${qualityList(quality)}
+    // Puanlı kalemler çubuklarda gösterildi; altta yalnızca ham ölçümler kalsın
+    card(tr("Kalite kalemleri","Quality components"), `<ul>${bars}</ul>${qualityList(Object.fromEntries(Object.entries(quality).filter(([key]) => !(key in caps))))}
       ${initial ? `<p class="warn alert">${tr("İlk denetim","First quality check")} · ${h(initial.summary || initial.message)}</p>` : ""}`)+
     card(tr("Ajan süreleri","Agent durations"), `<dl class="quality-detail">${durations.map(([label,duration])=>`<div><dt>${label}</dt><dd>${duration} ms</dd></div>`).join("")}</dl>`)+
     card(tr("Arama turları","Search rounds"), rows ? `<div class="table-wrap"><table><thead><tr>

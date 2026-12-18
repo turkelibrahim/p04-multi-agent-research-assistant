@@ -67,3 +67,14 @@ def test_missing_date_and_conflict_in_pdf(app_config, repo):
     pdf_dup = render_report_pdf_bytes(b_dup)
     text_dup = "\n".join(p.extract_text() or "" for p in PdfReader(BytesIO(pdf_dup)).pages)
     assert "Bilinmiyor" in text_dup
+
+
+def test_markdown_quality_lines_use_readable_names(app_config):
+    from p04_research.export.markdown_export import report_quality_lines
+    from p04_research.providers.mock_demo import DEMO_PRESETS
+    from p04_research.workflow.graph import execute_research_run
+
+    bundle, _, _ = execute_research_run(DEMO_PRESETS[0].default_question_tr, "tr", "standard", "demo", app_config)
+    text = "\n".join(report_quality_lines(bundle))
+    assert "Geliştirme gerekli" in text and "Alt soru kapsamı" in text and "Kapsam puanı" in text
+    assert "_" not in text  # ham alan adları (answered_sub_question_ratio vb.) görünmez

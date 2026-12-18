@@ -496,3 +496,34 @@ def test_evren_switches_to_large_context_model_when_auto_context_is_exceeded():
     _, usage = prov.plan("Test araştırma sorusu nedir?", "tr", "fast", 1)
     assert seen == ["auto", "qwen3.8-flash-next"]
     assert usage.model_calls == 1 and prov._model == "qwen3.8-flash-next"
+
+
+def test_evren_verifier_reasks_claims_the_model_skipped():
+    import json
+
+    from p04_research.models import ClaimRecord, EvidenceChunk, SourceRecord
+
+    requested = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        data = json.loads(json.loads(request.content)["messages"][1]["content"])
+        ids = [c["claim_id"] for c in data["claims"]]
+        requested.append(ids)
+        assert all(cid in data["instruction"] for cid in ids)
+        # İlk turda her gruptan yalnızca ilk iddiaya karar döner (gözlenen model davranışı)
+        answered = ids[:1] if len(requested) <= 2 else ids
+        return _chat_reply(json.dumps({"verifications": [
+            {"claim_id": cid, "verdict": "insufficient", "rationale": "Kanıt zayıf."} for cid in answered
+        ] + [{"claim_id": "C99", "verdict": "supported", "rationale": "İstenmeyen."}]}))
+
+    sources = [SourceRecord(source_id="S1", url="https://ornek.org/1", normalized_url="https://ornek.org/1",
+                            title="Kaynak", publisher="Örnek", retrieved_at="2026-11-30")]
+    chunks = [EvidenceChunk(chunk_id="E1", source_id="S1", round_no=1, excerpt_text="Ölçüm metni.", char_count=12)]
+    claims = [ClaimRecord(claim_id=f"C{n}", sq_id="SQ1", statement=f"İddia {n}", initial_source_id="S1",
+                          initial_chunk_id="E1", initial_quote="x") for n in range(1, 7)]
+
+    prov = _evren(handler, llm_model="glm-test")
+    result, usage = prov.verify_claims("Örnek konu nedir?", "tr", 1, claims, sources, chunks)
+    assert usage.model_calls == 3
+    assert sorted(requested[2]) == ["C2", "C3", "C5", "C6"]
+    assert [v.claim_id for v in result.verifications] == ["C1", "C2", "C3", "C4", "C5", "C6"]

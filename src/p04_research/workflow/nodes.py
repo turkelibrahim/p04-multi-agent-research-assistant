@@ -1422,11 +1422,15 @@ def make_nodes(
                 + redact_secrets(fallback_reason, secrets)
             )
 
-        answered = {finding.sq_id for finding in rep.supported_findings}
+        # Kaynaklar arası çelişkiyi doğru tespit etmek de alt soruyu ele almaktır
+        answered = {finding.sq_id for finding in rep.supported_findings} | {c.sq_id for c in rep.conflicts}
         coverage = len(answered & {sq.sq_id for sq in rep.sub_questions}) / max(1, len(rep.sub_questions))
         cited = {
             sid for finding in rep.supported_findings for sid in finding.citation_ids
             if sid in sources_by_id
+        } | {
+            side.source_id for c in rep.conflicts for side in (c.side_a, c.side_b)
+            if side.source_id in sources_by_id
         }
         trusted_types = {SourceType.OFFICIAL_INSTITUTION, SourceType.ACADEMIC_PEER_REVIEWED, SourceType.ENCYCLOPEDIA}
         trusted_ratio = sum(sources_by_id[sid].source_type in trusted_types for sid in cited) / max(1, len(cited))
@@ -1444,8 +1448,9 @@ def make_nodes(
             "engine_points": 0 if fallback_used or not cited else 5,
         }
         raw_score = sum(points.values())
-        quality_limited = defects or (state["mode"] == "live" and (
-            (overview and finding_count < 5) or social_count or fallback_used or raw_score < 80
+        # Etiket her modda puanla tutarlı olmalı: 80 altı hiçbir rapor "Yüksek" sayılmaz
+        quality_limited = defects or raw_score < 80 or (state["mode"] == "live" and (
+            (overview and finding_count < 5) or social_count or fallback_used
         ))
         if quality_limited and research_quality == "high":
             research_quality = "needs_improvement"
