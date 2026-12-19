@@ -108,6 +108,10 @@ class EvrenLLMProvider:
     """EVREN sohbet API'si üzerinden dört ajan rolünü yapılandırılmış Pydantic çıktıyla çalıştırır."""
 
     engine_name = "evren"
+    provider_label: str = "EVREN"
+    max_input_chars_override: int | None = None
+    max_output_tokens_override: int | None = None
+    max_chunk_chars_override: int | None = None
 
     def __init__(self, config: AppConfig, http_client: httpx.Client | None = None) -> None:
         self.config = config
@@ -245,7 +249,7 @@ class EvrenLLMProvider:
         detail = _error_text(resp)
         lowered = detail.lower()
         if code in (400, 413, 422) and any(w in lowered for w in ("context", "too long", "maximum", "bağlam", "token limit")):
-            raise ProviderError("context_length", f"EVREN modeli '{self._model}' için girdi çok uzun: {detail}", False)
+            raise ProviderError("context_length", f"{self.provider_label} modeli '{self._model}' için girdi çok uzun: {detail}", False)
         if code in (400, 422) and allow_format_downgrade and any(
             h in lowered for h in (*_FORMAT_ERROR_HINTS, *_THINKING_ERROR_HINTS)
         ):
@@ -281,11 +285,16 @@ class EvrenLLMProvider:
     # --- Yapılandırılmış çağrı ----------------------------------------------------
 
     def _request_body(self, model: str, messages: list[dict], text_format: type[BaseModel]) -> dict:
+        max_tokens = (
+            min(self.config.max_output_tokens, self.max_output_tokens_override)
+            if self.max_output_tokens_override
+            else self.config.max_output_tokens
+        )
         body: dict = {
             "model": model,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": self.config.max_output_tokens,
+            "max_tokens": max_tokens,
         }
         if self._format_mode == "json_schema":
             body["response_format"] = {
@@ -349,17 +358,21 @@ class EvrenLLMProvider:
                 if allow_retry and not transient_used and self._pinned:
                     transient_used = True
                     continue
+                timeout_hint = (
+                    " EVREN yoğun olabilir; birkaç dakika sonra tekrar deneyin veya MODEL_TIMEOUT_SEC değerini artırın."
+                    if self.engine_name == "evren"
+                    else " Yerel sunucunun yanıt verdiğinden ve modelin belleğe yüklendiğinden emin olun."
+                )
                 raise ProviderError(
                     "timeout",
-                    f"EVREN modeli '{model}' {self.config.model_timeout_sec} sn içinde yanıt vermedi. "
-                    "EVREN yoğun olabilir; birkaç dakika sonra tekrar deneyin veya MODEL_TIMEOUT_SEC değerini artırın.",
+                    f"{self.provider_label} modeli '{model}' {self.config.model_timeout_sec} sn içinde yanıt vermedi.{timeout_hint}",
                     True,
                 ) from exc
             except httpx.RequestError as exc:
                 if allow_retry and not transient_used:
                     transient_used = True
                     continue
-                raise ProviderError("network_error", f"EVREN servisine ulaşılamadı: {type(exc).__name__}", True) from exc
+                raise ProviderError("network_error", f"{self.provider_label} servisine ulaşılamadı: {type(exc).__name__}", True) from exc
 
             if self._is_busy(resp):
                 # İşlenmemiş istek: model çağrısı bütçesinden düşülmez
@@ -379,7 +392,7 @@ class EvrenLLMProvider:
                         continue
                 raise ProviderError(
                     "network_error",
-                    f"EVREN modelleri şu an yoğun ('{model}' dolu). Birkaç dakika sonra tekrar deneyin. "
+                    f"{self.provider_label} modelleri şu an yoğun ('{model}' dolu). Birkaç dakika sonra tekrar deneyin. "
                     f"Ayrıntı: {_error_text(resp)}",
                     retryable=True,
                 )
@@ -413,7 +426,7 @@ class EvrenLLMProvider:
                 elif self._format_mode != "none":
                     self._format_mode = _FORMAT_MODES[_FORMAT_MODES.index(self._format_mode) + 1]
                 else:
-                    raise ProviderError("api_error", f"EVREN isteği reddedildi (HTTP {resp.status_code}): {_error_text(resp)}", False)
+                    raise ProviderError("api_error", f"{self.provider_label} isteği reddedildi (HTTP {resp.status_code}): {_error_text(resp)}", False)
                 continue
 
             data = resp.json()
@@ -440,12 +453,17 @@ class EvrenLLMProvider:
                     ]
                     continue
                 truncated = choice.get("finish_reason") == "length"
-                raise ProviderError(
-                    "api_error",
-                    "EVREN yanıtı beklenen yapılandırılmış şemaya uymadı"
-                    + (" (yanıt uzunluk sınırında kesildi; EVREN_MAX_OUTPUT_TOKENS değerini artırın)." if truncated else "."),
-                    retryable=False,
-                ) from exc
+                if self.engine_name == "evren":
+                    msg = (
+                        "EVREN yanıtı beklenen yapılandırılmış şemaya uymadı"
+                        + (" (yanıt uzunluk sınırında kesildi; EVREN_MAX_OUTPUT_TOKENS değerini artırın)." if truncated else ".")
+                    )
+                else:
+                    msg = (
+                        f"{self.provider_label} yanıtı beklenen yapılandırılmış şemaya uymadı"
+                        + (" (yerel model bağlam veya çıktı uzunluk sınırında kesildi)." if truncated else ".")
+                    )
+                raise ProviderError("api_error", msg, retryable=False) from exc
 
             return parsed, UsageDelta(
                 model_calls=requests,
@@ -510,11 +528,16 @@ class EvrenLLMProvider:
             ),
         )
         fields.update(sources=[], chunks=[])
-        cap = self.config.max_llm_input_chars - len(system)
+        effective_limit = (
+            min(self.config.max_llm_input_chars, self.max_input_chars_override)
+            if self.max_input_chars_override
+            else self.config.max_llm_input_chars
+        )
+        cap = effective_limit - len(system)
         payload = encode(fields)
         if len(payload) > cap:
             raise ProviderError(
-                "input_budget", "EVREN girdi sınırı soru ve zorunlu alanlar için yetersiz.",
+                "input_budget", f"{self.provider_label} girdi sınırı soru ve zorunlu alanlar için yetersiz.",
                 retryable=False,
             )
         selected_sources: set[str] = set()
@@ -522,7 +545,11 @@ class EvrenLLMProvider:
             new_source = chunk.source_id not in selected_sources
             if new_source:
                 fields["sources"].append(source_metadata(sources_by_id[chunk.source_id]))
-            fields["chunks"].append(chunk.model_dump())
+            chunk_dict = chunk.model_dump()
+            if self.max_chunk_chars_override and len(chunk_dict.get("excerpt_text", "")) > self.max_chunk_chars_override:
+                chunk_dict["excerpt_text"] = chunk_dict["excerpt_text"][: self.max_chunk_chars_override]
+                chunk_dict["char_count"] = len(chunk_dict["excerpt_text"])
+            fields["chunks"].append(chunk_dict)
             candidate = encode(fields)
             if len(candidate) <= cap:
                 payload = candidate

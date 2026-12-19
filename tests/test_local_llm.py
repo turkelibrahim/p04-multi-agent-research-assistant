@@ -225,3 +225,81 @@ def test_web_api_local_llm_settings_validation_and_endpoints(tmp_path, monkeypat
     assert test_res.status_code == 200
     assert test_res.json()["model"] == "qwen2.5:3b"
     assert test_res.json()["elapsed_ms"] == 42
+
+
+def test_local_llm_errors_never_say_evren_and_backfills_verbatim_quote():
+    def truncated_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "{broken"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 100},
+            },
+        )
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen2.5:3b")
+    t_client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(truncated_handler))
+    prov = LocalLLMProvider(cfg, http_client=t_client)
+    assert prov.parallel_workers == 1
+    assert prov.max_output_tokens_override == 1400
+    with pytest.raises(ProviderError) as exc_info:
+        prov.plan("Yerel LLM testi nedir?", "tr", "fast", 1)
+    assert "Yerel LLM" in exc_info.value.message
+    assert "EVREN" not in exc_info.value.message
+
+    # Lowercase/numeric claim_id normalization + verbatim quote backfill on empty evidence_items
+    def verify_handler(request: httpx.Request) -> httpx.Response:
+        return _chat_reply(
+            json.dumps(
+                {
+                    "verifications": [
+                        {"claim_id": "c1", "verdict": "supported", "rationale": "Açık kanıt.", "evidence_items": []},
+                        {"claim_id": "2", "verdict": "insufficient", "rationale": "Yetersiz.", "evidence_items": []},
+                    ]
+                }
+            )
+        )
+
+    v_client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(verify_handler))
+    v_prov = LocalLLMProvider(cfg, http_client=v_client)
+    sources = [
+        SourceRecord(
+            source_id="S1",
+            url="https://ornek.org/1",
+            normalized_url="https://ornek.org/1",
+            title="Kaynak",
+            publisher="Örnek",
+            retrieved_at="2026-12-19",
+        )
+    ]
+    chunks = [
+        EvidenceChunk(
+            chunk_id="E1",
+            source_id="S1",
+            round_no=1,
+            excerpt_text="Birebir alıntı kanıtı burada yer alır ve iddiayı doğrular.",
+            char_count=58,
+        )
+    ]
+    claims = [
+        ClaimRecord(
+            claim_id="C1",
+            sq_id="SQ1",
+            statement="İddia 1.",
+            initial_source_id="S1",
+            initial_chunk_id="E1",
+            initial_quote="Birebir alıntı kanıtı burada yer alır",
+        ),
+        ClaimRecord(
+            claim_id="C2",
+            sq_id="SQ1",
+            statement="İddia 2.",
+            initial_source_id="S1",
+            initial_chunk_id="E1",
+            initial_quote="Başka bir ifade.",
+        ),
+    ]
+    out, _ = v_prov.verify_claims("Test?", "tr", 1, claims, sources, chunks)
+    assert [v.claim_id for v in out.verifications] == ["C1", "C2"]
+    assert len(out.verifications[0].evidence_items) == 1
+    assert out.verifications[0].evidence_items[0].quote == "Birebir alıntı kanıtı burada yer alır"
