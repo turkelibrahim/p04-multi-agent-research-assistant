@@ -38,6 +38,7 @@ from p04_research.models import (
 )
 from p04_research.providers.base import ProviderError, UsageDelta
 from p04_research.providers.evren_llm import EvrenLLMProvider
+from p04_research.providers.local_llm import LocalLLMProvider
 from p04_research.providers.mock_demo import clean_question_title
 from p04_research.verification_rules import (
     _content_tokens,
@@ -1265,18 +1266,22 @@ class ResilientLiveLLMProvider:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self._llm = EvrenLLMProvider(config)
+        if config.llm_provider == "local_llm":
+            self._llm: EvrenLLMProvider = LocalLLMProvider(config)
+            self.engine = "local_llm"
+        else:
+            self._llm = EvrenLLMProvider(config)
+            self.engine = "evren"
         self._fallback = ExtractiveLiveLLMProvider()
-        self.engine = "evren"
         self.fallback_reason: str | None = None
         self.stopped = False
 
     def resolved_model(self) -> str | None:
-        """EVREN'de gerçekten kullanılan model (otomatik seçildiyse çağrıdan sonra belli olur)."""
+        """EVREN veya Yerel LLM'de gerçekten kullanılan model (otomatik seçildiyse çağrıdan sonra belli olur)."""
         return self._llm._model
 
     def _call_with_fallback(self, fn_name: str, *args, **kwargs):
-        if self.engine == "evren":
+        if self.engine in ("evren", "local_llm"):
             try:
                 return getattr(self._llm, fn_name)(*args, **kwargs)
             except ProviderError as exc:

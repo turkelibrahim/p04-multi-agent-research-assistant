@@ -5,6 +5,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from dotenv import set_key
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -16,6 +17,9 @@ from p04_research.research_options import normalize_domains
 class WorkspaceSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    llm_provider: Literal["evren", "local_llm"] = "evren"
+    local_llm_base_url: str = Field(default="http://127.0.0.1:11434/v1", max_length=240)
+    local_llm_model: str = Field(default="", max_length=120, pattern=r"^(?:\w[\w./:@-]*)?$")
     llm_model: str = Field(default="", max_length=120, pattern=r"^(?:\w[\w./:@-]*)?$")
     fallback_policy: Literal["stop", "continue"] = "stop"
     max_model_calls: int = Field(default=14, ge=1, le=30)
@@ -30,12 +34,25 @@ class WorkspaceSettings(BaseModel):
     default_depth: Literal["fast", "standard"] = "standard"
     default_language: Literal["tr", "en"] = "tr"
 
-    @field_validator("llm_model")
+    @field_validator("llm_model", "local_llm_model")
     @classmethod
     def validate_model_name(cls, value: str) -> str:
         if value.lower().replace("-", "_").startswith(("sk_", "tvly_")):
             raise ValueError("A model name is required")
         return value
+
+    @field_validator("local_llm_base_url")
+    @classmethod
+    def validate_local_llm_url(cls, value: str) -> str:
+        cleaned = (value or "").strip().rstrip("/")
+        parsed = urlsplit(cleaned)
+        host = (parsed.hostname or "").lower()
+        allowed_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+        if parsed.scheme not in ("http", "https") or not host:
+            raise ValueError("A valid http(s) local URL is required")
+        if host not in allowed_hosts and not host.endswith(".local"):
+            raise ValueError("Local LLM endpoint must point to localhost or a .local host")
+        return cleaned
 
     @field_validator("preferred_domains", "excluded_domains")
     @classmethod
@@ -44,6 +61,7 @@ class WorkspaceSettings(BaseModel):
 
     def apply(self, config: AppConfig) -> AppConfig:
         names = {
+            "llm_provider", "local_llm_base_url", "local_llm_model",
             "llm_model", "fallback_policy", "max_model_calls", "max_search_calls_fast",
             "max_search_calls_standard", "total_run_timeout_sec", "max_results_per_query",
             "max_cost_usd", "preferred_domains", "excluded_domains",

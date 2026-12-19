@@ -194,7 +194,10 @@ def execute_research_run(
             llm_provider = llm_provider or ResilientLiveLLMProvider(cfg)
             search_provider = search_provider or TavilySearchProvider(cfg)
 
-    llm_label = cfg.llm_model or "EVREN (otomatik model)"
+    if cfg.llm_provider == "local_llm":
+        llm_label = cfg.local_llm_model or "Local LLM (otomatik model)"
+    else:
+        llm_label = cfg.llm_model or "EVREN (otomatik model)"
     model_label = "Demo (çevrimdışı)" if mode_val == "demo" else llm_label
     run_id = run_id or new_run_id()
     started_at = datetime.now(UTC).isoformat(timespec="seconds")

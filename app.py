@@ -29,7 +29,7 @@ if str(_SRC_DIR) not in sys.path:
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
-from pydantic import BaseModel, ValidationError, model_validator  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError, model_validator  # noqa: E402
 
 from p04_research.app_settings import WorkspaceSettings, write_keys  # noqa: E402
 from p04_research.config import AppConfig, load_config, redact_secrets, validate_question  # noqa: E402
@@ -46,6 +46,7 @@ from p04_research.export.pdf_export import render_report_pdf_bytes  # noqa: E402
 from p04_research.models import RunBundle, RunEvent, RunStatus, SourceRecord  # noqa: E402
 from p04_research.providers.base import ProviderError  # noqa: E402
 from p04_research.providers.evren_llm import EvrenLLMProvider  # noqa: E402
+from p04_research.providers.local_llm import LocalLLMProvider  # noqa: E402
 from p04_research.providers.mock_demo import DEMO_PRESET_KEYS, DEMO_PRESETS  # noqa: E402
 from p04_research.providers.tavily_search import TavilySearchProvider  # noqa: E402
 from p04_research.research_options import ResearchOptions  # noqa: E402
@@ -97,11 +98,20 @@ class HealthResponse(BaseModel):
     ok: bool
 
 
+class LocalInferenceTestRequest(BaseModel):
+    prompt: str = Field(
+        default="Briefly explain in two sentences how verbatim quote verification reduces LLM hallucination.",
+        min_length=3,
+        max_length=1000,
+    )
+
+
 class ResearchRequest(BaseModel):
     question: str = ""
     mode: Literal["demo", "live"] = "demo"
     depth: Literal["fast", "standard"] = "standard"
     language: Literal["tr", "en"] = "tr"
+    llm_provider: Literal["evren", "local_llm"] | None = None
     idempotency_key: str | None = None
     preset_key: str | None = None
     parent_run_id: str | None = None
@@ -486,7 +496,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         return FileResponse(_WEB_DIR / "index.html")
 
     health: dict[str, tuple[float, dict]] = {}
-    health_locks = {service: threading.Lock() for service in ("llm", "search")}
+    health_locks = {service: threading.Lock() for service in ("llm", "local_llm", "search")}
 
     def cached_health(service: str) -> dict:
         item = health.get(service)
@@ -506,6 +516,15 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
                     if not result.ok:
                         raise ProviderError("unexpected_response", "EVREN sağlık yanıtı doğrulanamadı.", False)
                     outcome = {"status": "ok", "model": provider.model_name()}
+                elif service == "local_llm":
+                    local_provider = LocalLLMProvider(config)
+                    model = local_provider.model_name()
+                    result, _ = local_provider._parse_structured(
+                        "Reply with ok=true.", "Connection check", HealthResponse, remaining_budget=1,
+                    )
+                    if not result.ok:
+                        raise ProviderError("unexpected_response", "Yerel LLM sağlık yanıtı doğrulanamadı.", False)
+                    outcome = {"status": "ok", "model": model, "endpoint": config.local_llm_base_url}
                 else:
                     TavilySearchProvider(config).search("Ankara", max_results=1, depth="fast")
                     outcome = {"status": "ok"}
@@ -522,6 +541,10 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
     @api.get("/api/health/llm")
     def llm_health(refresh: bool = False) -> dict:
         return check_health("llm", refresh)
+
+    @api.get("/api/health/local-llm")
+    def local_llm_health(refresh: bool = False) -> dict:
+        return check_health("local_llm", refresh)
 
     @api.get("/api/health/search")
     def search_health(refresh: bool = False) -> dict:
@@ -556,9 +579,14 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
     def get_app_config() -> dict[str, Any]:
         force_demo = os.environ.get("P04_FORCE_DEMO_DEFAULT") == "1"
         llm = cached_health("llm")
+        local_llm = cached_health("local_llm")
         search = cached_health("search")
+        llm_ready = (
+            (config.llm_provider == "local_llm" and local_llm["status"] != "error")
+            or (config.llm_provider == "evren" and config.has_llm_key() and llm["status"] != "error")
+        )
         live_ready = config.has_tavily_key() and search["status"] != "error" and (
-            config.fallback_policy == "continue" or (config.has_llm_key() and llm["status"] != "error")
+            config.fallback_policy == "continue" or llm_ready
         )
         default_mode = "live" if live_ready and not force_demo else "demo"
         return {
@@ -566,11 +594,16 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "default_depth": settings.default_depth,
             "default_language": settings.default_language,
             "llm_health": llm,
+            "local_llm_health": local_llm,
             "search_health": search,
             "fallback_policy": config.fallback_policy,
             "has_tavily_key": config.has_tavily_key(),
             "has_llm_key": config.has_llm_key(),
-            "llm_provider": "EVREN",
+            "has_local_llm_config": config.has_local_llm_config(),
+            "active_llm_provider": config.llm_provider,
+            "local_llm_base_url": config.local_llm_base_url,
+            "local_llm_model": config.local_llm_model,
+            "llm_provider": "EVREN" if config.llm_provider == "evren" else "Local LLM",
             "presets": [
                 {
                     "key": p.key,
@@ -592,6 +625,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "tavily_key_mask": "••••••••" if config.has_tavily_key() else None,
             "database_bytes": repo.db_path.stat().st_size,
             "llm_health": cached_health("llm"),
+            "local_llm_health": cached_health("local_llm"),
             "search_health": cached_health("search"),
         }
 
@@ -618,7 +652,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
                 if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:+/=-]{12,2048}", value.strip()):
                     raise ValueError()
                 keys[env] = value.strip()
-            with settings_lock, health_locks["llm"], health_locks["search"]:
+            with settings_lock, health_locks["llm"], health_locks["local_llm"], health_locks["search"]:
                 updated = WorkspaceSettings.model_validate({**settings.model_dump(), **data})
                 if keys:
                     write_keys(root / ".env", keys)
@@ -653,6 +687,38 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         chat_models = chat_model_candidates([str(m["id"]) for m in metadata], metadata)
         return {"models": chat_models, "selected": config.llm_model or None,
                 "auto": chat_models[0] if chat_models else None, "error": None}
+
+    @api.get("/api/llm/local/models")
+    def local_llm_models() -> dict[str, Any]:
+        """Yerel LLM sunucusundaki (Ollama / LM Studio) kullanılabilir modelleri döndürür."""
+        try:
+            models = LocalLLMProvider(config).list_models()
+        except ProviderError as exc:
+            return {
+                "models": [],
+                "selected": config.local_llm_model or None,
+                "auto": None,
+                "endpoint": config.local_llm_base_url,
+                "error": redact_secrets(exc.message, config.known_secrets()),
+            }
+        return {
+            "models": models,
+            "selected": config.local_llm_model or None,
+            "auto": models[0] if models else None,
+            "endpoint": config.local_llm_base_url,
+            "error": None,
+        }
+
+    @api.post("/api/llm/local/test")
+    def test_local_llm_inference(body: LocalInferenceTestRequest, request: Request) -> dict[str, Any]:
+        """Appendix C: Senaryosuz bağımsız yerel LLM çıkarım testi çalıştırır."""
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="Aynı kaynak gerekir. / Same origin required.")
+        try:
+            return LocalLLMProvider(config).independent_inference_test(body.prompt)
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=redact_secrets(exc.message, config.known_secrets())) from None
 
     @api.get("/api/history/export.zip")
     def export_history() -> Response:
@@ -777,7 +843,12 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             language=lang,
             depth=depth,
             mode=mode,
-            config=replace(config, research_options=req.options, fallback_policy="stop" if req.require_model else config.fallback_policy),
+            config=replace(
+                config,
+                llm_provider=req.llm_provider or config.llm_provider,
+                research_options=req.options,
+                fallback_policy="stop" if req.require_model else config.fallback_policy,
+            ),
             repository=repo,
             idempotency_key=req.idempotency_key or f"web_{uuid.uuid4().hex}",
             preset_key=req.preset_key,
@@ -801,8 +872,12 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=400, detail=err_msg)
 
-        run_config = replace(config, research_options=req.options,
-                             fallback_policy="stop" if req.require_model else config.fallback_policy)
+        run_config = replace(
+            config,
+            llm_provider=req.llm_provider or config.llm_provider,
+            research_options=req.options,
+            fallback_policy="stop" if req.require_model else config.fallback_policy,
+        )
         idem = req.idempotency_key or f"web_{uuid.uuid4().hex}"
         node_labels = _NODE_DISPLAY["en" if lang == "en" else "tr"]
         existing_id = repo.get_run_id_by_idempotency_key(idem)

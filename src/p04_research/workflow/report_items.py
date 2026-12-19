@@ -160,7 +160,11 @@ def report_items(
             break
         if len(years) >= 2 and re.search(r"insa|yapim|construct|built", folded):
             add_fact("Construction years" if en else "Yapım yılları", f"{min(years)}–{max(years)}", ids)
-        if names and re.search(r"mimar|architect|designed", folded):
+        if (
+            names
+            and re.search(r"\bmimar(?:i|lar[ıi]?)?\b|\barchitects?\b|\bdesigned\s+by\b", folded)
+            and not re.search(r"\bmimarlik\b|\bfakulte|\bfaculty\b", folded)
+        ):
             add_fact("Architects" if en else "Mimarlar", ", ".join(re.split(r" ve | and ", names[0])), ids)
         locations = list(dict.fromkeys(re.findall(
             r"\b([A-ZÇĞİÖŞÜ][\wçğıöşü]+)(?=(?:['’](?:da|de|ta|te|nın|nin|nun|nün)|"

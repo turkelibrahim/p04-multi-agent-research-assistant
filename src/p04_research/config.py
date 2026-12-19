@@ -15,6 +15,7 @@ from p04_research.research_options import ResearchOptions
 MIN_QUESTION_CHARS = 10
 MAX_QUESTION_CHARS = 2000
 DEFAULT_EVREN_BASE_URL = "https://evren-llmapi.ssyz.org.tr/v1"
+DEFAULT_LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
 
 _SECRET_PATTERNS = [
     re.compile(r"sk[-][A-Za-z0-9_-]{12,}"),
@@ -53,6 +54,10 @@ class AppConfig:
 
     evren_api_key: str | None = None
     evren_base_url: str = DEFAULT_EVREN_BASE_URL
+    llm_provider: str = "evren"
+    local_llm_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL
+    local_llm_model: str = ""
+    local_llm_api_key: str = "ollama"
     llm_model: str = ""  # Boşsa EVREN model listesinden otomatik seçilir
     max_output_tokens: int = 6000
     evren_thinking: bool = False  # Düşünen modellerde iç akıl yürütmeyi kapatmak yanıtı belirgin hızlandırır
@@ -83,6 +88,9 @@ class AppConfig:
 
     def has_llm_key(self) -> bool:
         return _has_api_key(self.evren_api_key)
+
+    def has_local_llm_config(self) -> bool:
+        return bool((self.local_llm_base_url or "").strip())
 
     def has_tavily_key(self) -> bool:
         return _has_api_key(self.tavily_api_key)
@@ -141,6 +149,12 @@ def load_config(
         excluded_domains=(get_val("P04_EXCLUDED_DOMAINS", "") or "").replace(",", " ").split(),
         evren_api_key=get_val("EVREN_API_KEY"),
         evren_base_url=(get_val("EVREN_BASE_URL", DEFAULT_EVREN_BASE_URL) or DEFAULT_EVREN_BASE_URL).rstrip("/"),
+        llm_provider="local_llm" if (get_val("LLM_PROVIDER", "evren") or "evren").lower() == "local_llm" else "evren",
+        local_llm_base_url=(
+            get_val("LOCAL_LLM_BASE_URL", DEFAULT_LOCAL_LLM_BASE_URL) or DEFAULT_LOCAL_LLM_BASE_URL
+        ).rstrip("/"),
+        local_llm_model=get_val("LOCAL_LLM_MODEL", "") or "",
+        local_llm_api_key=get_val("LOCAL_LLM_API_KEY", "ollama") or "ollama",
         llm_model=get_val("EVREN_MODEL", "") or "",
         max_output_tokens=_parse_int(get_val("EVREN_MAX_OUTPUT_TOKENS"), 6000),
         evren_thinking=(get_val("EVREN_THINKING", "off") or "off").lower() in ("on", "1", "true", "açık", "acik"),

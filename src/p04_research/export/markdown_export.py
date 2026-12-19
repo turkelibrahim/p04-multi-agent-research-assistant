@@ -21,6 +21,22 @@ _BIDI_NOISE_RE = re.compile(r"[\u200b\u200e\u200f\u202a-\u202e\ufeff]")
 _INLINE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _PUNCT_NORM_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
+_MD_HEADING_INLINE_RE = re.compile(r"(?:^|\s)#{1,6}\s+")
+_REPEATED_PHRASE_RE = re.compile(r"\b(.{8,60}?)\s+(?:öğrencisi\s+)?\1\b", re.IGNORECASE)
+
+
+def clean_report_prose(text: str) -> str:
+    """Rapor metinlerindeki ham Markdown başlık (#/##/###) ve tekrarlı başlık artıklarını temizler."""
+    cleaned = _BIDI_NOISE_RE.sub("", text or "")
+    cleaned = _MD_HEADING_INLINE_RE.sub(" ", cleaned)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    # Tekrarlanan başlık yankılarını (ör. "Meslek Yüksekokulu Meslek Yüksekokulu ...") sadeleştir
+    for _ in range(3):
+        next_cleaned = _REPEATED_PHRASE_RE.sub(r"\1", cleaned)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    return _WS_RE.sub(" ", cleaned).strip()
 
 _PUBLISHER_BRAND_MAP: dict[str, str] = {
     "pwc.com.tr": "PwC Türkiye",
@@ -290,7 +306,7 @@ _BREAKDOWN_CAPS = {
     "coverage_points": 35, "finding_points": 30, "trusted_source_points": 20,
     "source_integrity_points": 10, "engine_points": 5,
 }
-_ENGINE_NAMES = {"evren": "EVREN", "demo": "Demo", "local_fallback": "Yerel motor"}
+_ENGINE_NAMES = {"evren": "EVREN", "local_llm": "Local LLM", "demo": "Demo", "local_fallback": "Yerel motor"}
 
 
 def report_quality_lines(bundle: RunBundle) -> list[str]:
@@ -375,11 +391,11 @@ def render_report_markdown(bundle: RunBundle) -> str:
     # 1. Kısa Yanıt
     lines.append(f"## {'Kısa Yanıt' if lang == 'tr' else 'Short Answer'}")
     lines.append("")
-    lines.append(rep.short_answer)
+    lines.append(clean_report_prose(rep.short_answer))
     lines.append("")
     for heading, items in enriched_report_sections(bundle):
         if items:
-            lines.extend([f"## {heading}", "", *[f"- {item}" for item in items], ""])
+            lines.extend([f"## {heading}", "", *[f"- {clean_report_prose(item)}" for item in items], ""])
 
     # 2. Temel Bulgular
     lines.append(f"## {t('report_heading_findings', lang)}")
@@ -392,22 +408,24 @@ def render_report_markdown(bundle: RunBundle) -> str:
             cites = " ".join(f"[{sid}]" for sid in item.citation_ids)
             cite_suffix = f" {cites}" if cites else ""
             primary_q = item.quotes[0] if item.quotes else None
+            stmt_clean = clean_report_prose(item.statement)
+            quote_clean = clean_report_prose(primary_q.quote) if primary_q is not None else ""
             is_dup = (
                 primary_q is not None
                 and not primary_q.explanatory_note
                 and primary_q.quote_language == lang
-                and is_statement_duplicate_of_quote(item.statement, primary_q.quote)
+                and is_statement_duplicate_of_quote(stmt_clean, quote_clean)
             )
             if item.language_note and primary_q is not None:
-                lines.extend([f"- _{item.language_note}_{cite_suffix}", f'  > "{primary_q.quote}"'])
+                lines.extend([f"- _{clean_report_prose(item.language_note)}_{cite_suffix}", f'  > "{quote_clean}"'])
             elif is_dup and primary_q is not None:
-                lines.append(f"- {primary_q.quote}{cite_suffix}")
+                lines.append(f"- {quote_clean}{cite_suffix}")
             else:
-                lines.append(f"- **{item.statement}**{cite_suffix}")
+                lines.append(f"- **{stmt_clean}**{cite_suffix}")
                 if primary_q is not None:
-                    lines.append(f'  > "{primary_q.quote}"')
+                    lines.append(f'  > "{quote_clean}"')
                     if primary_q.explanatory_note:
-                        lines.append(f"  > _{primary_q.explanatory_note}_")
+                        lines.append(f"  > _{clean_report_prose(primary_q.explanatory_note)}_")
             if item.causation_warning:
                 note_lbl = "Not" if lang == "tr" else "Note"
                 lines.append(f"  - _{note_lbl}: {item.causation_warning}_")

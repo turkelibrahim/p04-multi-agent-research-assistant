@@ -3,7 +3,7 @@
 const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
-  config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr"},
+  config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren"},
   runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
 };
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
@@ -60,9 +60,15 @@ function renderHistory() {
 function renderConnections() {
   const el = document.querySelector("#connection-summary");
   if (!el || !state.config) return;
-  el.innerHTML = [["EVREN", "llm", "llm"], ["Tavily", "search", "tavily"]].map(([label, check, key]) => {
+  const activeLocal = state.config.active_llm_provider === "local_llm";
+  const items = [
+    ["EVREN", "llm", "llm"],
+    ...(activeLocal || state.config.local_llm_health?.status !== "unchecked" ? [["Local LLM", "local_llm", "local_llm_config"]] : []),
+    ["Tavily", "search", "tavily"],
+  ];
+  el.innerHTML = items.map(([label, check, key]) => {
     const status = state.config[check + "_health"]?.status;
-    const present = state.config["has_" + key + "_key"];
+    const present = state.config["has_" + key + "_key"] || state.config["has_" + key];
     const text = status === "ok" ? tr("Bağlı", "Connected")
       : status === "error" ? tr("Hata", "Error")
         : present ? tr("Test edilmedi", "Untested") : tr("Anahtar eksik", "Key missing");
@@ -98,6 +104,7 @@ function renderHome() {
       <p id="form-error" class="bad" role="alert" hidden></p>
       <div class="row">
         ${select("mode", tr("Mod", "Mode"), [["live",tr("Canlı Web","Live Web")],["demo","Demo"]], d.mode)}
+        ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), [["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Yerel LLM (On-Device)","Local LLM (On-Device)")]], d.llm_provider || "evren")}
         ${select("depth", tr("Derinlik", "Depth"), [["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]], d.depth)}
         ${select("language", tr("Dil", "Language"), [["tr","Türkçe"],["en","English"]], d.language)}
       </div>
@@ -171,11 +178,12 @@ async function navigate() {
   } else if (here === "/settings") {
     main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><p role="status">${tr("Yükleniyor…","Loading…")}</p>`;
     try {
-      const [settings, catalog] = await Promise.all([
+      const [settings, catalog, localCatalog] = await Promise.all([
         api("/api/settings"),
         api("/api/llm/models").catch(() => ({models: [], auto: null, error: "unavailable"})),
+        api("/api/llm/local/models").catch(() => ({models: [], auto: null, error: "unavailable"})),
       ]);
-      if (revision === state.revision) renderSettings(settings, catalog);
+      if (revision === state.revision) renderSettings(settings, catalog, localCatalog);
     } catch (error) { if (revision === state.revision) showError(error); }
   } else {
     const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process))?$/);
@@ -238,7 +246,7 @@ const qualityLabels = {
   trusted_source_points:["Kaynak niteliği","Source quality"], source_integrity_points:["Kanıt bütünlüğü","Evidence integrity"],
   engine_points:["Motor","Engine"], score_cap_adjustment:["Puan sınırı","Score cap"],
 };
-const engineName = value => ({evren:"EVREN",demo:"Demo",local_fallback:tr("Yerel motor","Local fallback")}[value] || "—");
+const engineName = value => ({evren:"EVREN",local_llm:tr("Yerel LLM","Local LLM"),demo:"Demo",local_fallback:tr("Yerel motor","Local fallback")}[value] || "—");
 const money = value => value == null ? "—" : "$" + Number(value).toFixed(5);
 function qualityList(breakdown) {
   return `<dl class="quality-detail">${Object.entries(breakdown || {}).map(([key,value]) =>
@@ -386,7 +394,7 @@ document.addEventListener("change", event => {
   const form = event.target.closest("#research");
   if (!form) return;
   const input = event.target;
-  if (["mode","depth","language"].includes(input.name)) {
+  if (["mode","depth","language","llm_provider"].includes(input.name)) {
     state.draft[input.name] = input.value;
     if (input.name === "language") {
       document.documentElement.lang = input.value;
@@ -593,6 +601,7 @@ async function init() {
     state.draft.mode = state.config.default_mode || "demo";
     state.draft.language = state.config.default_language || "tr";
     state.draft.depth = state.config.default_depth || "standard";
+    state.draft.llm_provider = state.config.active_llm_provider || "evren";
   } catch (error) { announce(error.message); }
   renderSidebar();
   await navigate();
@@ -823,16 +832,22 @@ function renderProcess(bundle, panel) {
     </tr></thead><tbody>${rows}</tbody></table></div>` : empty("Arama kaydı yok.","No searches recorded."))+actions;
 }
 
-function renderSettings(settings, catalog = {models: []}) {
+function renderSettings(settings, catalog = {models: []}, localCatalog = {models: []}) {
   const needsTerms = settings.llm_health?.error_type === "terms_required"
     || /şartlar|terms/i.test(String(catalog.error || ""));
   const autoLabel = catalog.auto ? tr(`Otomatik (${catalog.auto})`, `Automatic (${catalog.auto})`) : tr("Otomatik", "Automatic");
   const modelIds = [...new Set([...(catalog.models || []), settings.llm_model].filter(Boolean))];
   const models = [["", autoLabel], ...modelIds.map(m => [m, m])];
+  const localAutoLabel = localCatalog.auto ? tr(`Otomatik (${localCatalog.auto})`, `Automatic (${localCatalog.auto})`) : tr("Otomatik", "Automatic");
+  const localModelIds = [...new Set([...(localCatalog.models || []), settings.local_llm_model].filter(Boolean))];
+  const localModels = [["", localAutoLabel], ...localModelIds.map(m => [m, m])];
   const catalogNote = catalog.error === "missing_key"
     ? tr("Model listesini görmek için EVREN API anahtarını kaydet.", "Save the EVREN API key to load the model list.")
     : catalog.error ? tr("EVREN model listesi alınamadı: ", "Could not load EVREN models: ") + catalog.error
       : tr(`EVREN'de ${modelIds.length} model bulundu.`, `${modelIds.length} EVREN models found.`);
+  const localNote = localCatalog.error
+    ? tr("Yerel LLM sunucusuna ulaşılamadı: ", "Could not reach local LLM runtime: ") + localCatalog.error
+    : tr(`Yerel sunucuda ${localModelIds.length} model bulundu.`, `${localModelIds.length} local models found.`);
   const health = (service,label,masked) => `<div><h3>${label}</h3>
     <p id="health-${service}" role="status">${h(settings[service+"_health"]?.message || (settings[service+"_health"]?.status === "ok" ?
     tr("Bağlı","Connected") : masked ? tr("Test edilmedi","Untested") : tr("Anahtar eksik","Key missing")))}</p>
@@ -848,9 +863,22 @@ function renderSettings(settings, catalog = {models: []}) {
   main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><form id="settings-form">
     ${card(tr("Bağlantılar","Connections"),`<div class="grid">${health("llm","EVREN",settings.evren_key_mask)}
     ${health("search","Tavily",settings.tavily_key_mask)}</div>
-    <div class="row">${select("llm_model",tr("EVREN modeli","EVREN model"),models,settings.llm_model || "")}
+    <div class="row">${select("llm_provider",tr("Varsayılan LLM sağlayıcısı","Default LLM provider"),[["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Yerel LLM (On-Device)","Local LLM (On-Device)")]],settings.llm_provider || "evren")}
+    ${select("llm_model",tr("EVREN modeli","EVREN model"),models,settings.llm_model || "")}
     ${select("fallback_policy",tr("Yedek motor politikası","Fallback policy"),[["stop",tr("Durdur","Stop")],["continue",tr("Devam et ve uyar","Continue and warn")]],settings.fallback_policy)}</div>
-    <small>${h(catalogNote)} ${tr("Sunucu","Server")}: ${h(settings.evren_base_url || "")}</small>`)}
+    <small>${h(catalogNote)} ${tr("Sunucu","Server")}: ${h(settings.evren_base_url || "")}</small>
+    <hr><h3>${tr("Yerel LLM (On-Device / Ollama / LM Studio)","Local LLM (On-Device / Ollama / LM Studio)")}</h3>
+    <p id="health-local_llm" role="status">${h(settings.local_llm_health?.message || (settings.local_llm_health?.status === "ok" ? tr("Bağlı","Connected") + (settings.local_llm_health?.model ? ` (${settings.local_llm_health.model})` : "") : tr("Test edilmedi","Untested")))}</p>
+    <div class="grid">
+    <label>${tr("Yerel uç nokta (OpenAI uyumlu)","Local endpoint (OpenAI-compatible)")}<input name="local_llm_base_url" value="${h(settings.local_llm_base_url || "http://127.0.0.1:11434/v1")}"></label>
+    ${select("local_llm_model",tr("Yerel model","Local model"),localModels,settings.local_llm_model || "")}
+    </div>
+    <div class="row"><button type="button" data-health="local_llm">${tr("Yerel bağlantıyı test et","Test local connection")}</button>
+    <small>${h(localNote)}</small></div>
+    <div class="card"><label>${tr("Bağımsız yerel LLM çıkarım testi","Independent Local LLM inference test")}
+    <input id="local-llm-prompt" value="${h(tr("Birebir alıntı doğrulaması halüsinasyonu nasıl azaltır? İki cümlede açıkla.","Briefly explain in two sentences how verbatim quote verification reduces LLM hallucination."))}"></label>
+    <button type="button" data-local-llm-test>${tr("Bağımsız çıkarım testi çalıştır","Run independent inference test")}</button>
+    <div id="local-llm-test-result" role="status"></div></div>`)}
     ${card(tr("Araştırma bütçesi","Research budget"),`<div class="grid">
     ${number("max_model_calls","Model çağrısı","Model calls",1,30)}
     ${number("max_search_calls_fast","Hızlı arama sınırı","Fast search limit",1,20)}
@@ -953,13 +981,35 @@ document.addEventListener("click", async event => {
   check.disabled = true;
   target.textContent = tr("Test ediliyor…","Testing…");
   try {
-    const response = await api("/api/health/" + service + "?refresh=1");
-    target.textContent = response.status==="ok" ? tr("Bağlantı başarılı.","Connection succeeded.") :
+    const endpoint = service === "local_llm" ? "/api/health/local-llm?refresh=1" : "/api/health/" + service + "?refresh=1";
+    const response = await api(endpoint);
+    target.textContent = response.status==="ok" ? tr("Bağlantı başarılı.","Connection succeeded.") + (response.model ? ` (${response.model})` : "") :
       response.message || tr("Bağlantı başarısız.","Connection failed.");
     state.config[service+"_health"] = response;
     renderConnections();
   } catch (error) { target.textContent = error.message; }
   finally { check.disabled = false; }
+});
+
+document.addEventListener("click", async event => {
+  const btn = event.target.closest("[data-local-llm-test]");
+  if (!btn) return;
+  const out = document.querySelector("#local-llm-test-result");
+  const prompt = document.querySelector("#local-llm-prompt")?.value?.trim() || "";
+  btn.disabled = true;
+  out.innerHTML = `<p>${tr("Yerel LLM çıkarım testi çalıştırılıyor…","Running Local LLM inference test…")}</p>`;
+  try {
+    const res = await api("/api/llm/local/test", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({prompt}),
+    });
+    out.innerHTML = `<p class="good alert"><strong>${h(res.model)}</strong> · ${h(res.endpoint)} · ${h(res.elapsed_ms)} ms</p><p>${h(res.response)}</p>`;
+  } catch (error) {
+    out.innerHTML = `<p class="bad alert">${h(error.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 function confirmAction(title, detail) {

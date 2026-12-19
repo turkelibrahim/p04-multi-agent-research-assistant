@@ -70,7 +70,10 @@ _COMMON_TR_TYPO_MAP: tuple[tuple[str, str], ...] = (
     (r"\bgelışıtıırız\b|\bgelıstırırız\b|\bgelistiririz\b|\bgelıştırırız\b|\bgelıstırebılırız\b", "geliştirilebilir"),
     (r"\bfarkindalik\b|\bfarkındalık\b", "farkındalık"),
     (r"\barastirma\b|\baraştırma\b", "araştırma"),
-    (r"\bhakkinda\b|\bhakkında\b", "hakkında"),
+    (r"\bhakkinda\b|\bhakkında\b|\bhakinda\b|\bhakında\b", "hakkında"),
+    (r"\bbilgi\b|\bbılgı\b|\bbılgı\b", "bilgi"),
+    (r"\buniversitesı\b|\büniversitesı\b|\buniversitesi\b", "üniversitesi"),
+    (r"\buniversite\b", "üniversite"),
     (r"\bcozum\b", "çözüm"),
     (r"\boneri\b", "öneri"),
     (r"\begitim\b", "eğitim"),
@@ -122,16 +125,33 @@ def clean_report_title(title: str) -> str:
         if cleaned.startswith(prefix):
             cleaned = cleaned[len(prefix) :].strip()
 
+    cleaned = normalize_tr_typos(cleaned)
+
     stripped_lead = _CONVERSATIONAL_LEAD_RE.sub("", cleaned).strip()
     if stripped_lead and stripped_lead != cleaned and len(stripped_lead) >= 12:
-        cleaned = normalize_tr_typos(stripped_lead)
+        cleaned = stripped_lead
         cleaned = re.sub(r"\bbul\s+ve\s+", "ve ", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bbunu\s+daha\s+da\s+", "", cleaned, flags=re.IGNORECASE)
         words = cleaned.split()
         if len(words) >= 4 and words[-1].lower() in {w.lower() for w in words[:-1]}:
             words.pop()
             cleaned = " ".join(words)
-        cleaned = cleaned[:1].upper() + cleaned[1:]
+
+    trailing_cmd = re.sub(
+        r"\s+(?:(?:hakkında|konusunda)\s+(?:genel\s+|detaylı\s+|kapsamlı\s+)?bilgi\s+ver(?:ir\s+misin)?(?:\s+bana)?|"
+        r"(?:hakkında|konusunda)\s+(?:bana\s+)?(?:bilgi\s+ver|anlat|açıkla)|"
+        r"bilgi\s+ver(?:\s+bana)?)\s*[.!]?$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if trailing_cmd != cleaned:
+        trimmed = trailing_cmd.strip(" ?!.,:;-")
+        if len(trimmed) >= 6:
+            cleaned = trimmed
+
+    if cleaned:
+        cleaned = cleaned[:1].replace("i", "İ").upper() + cleaned[1:]
 
     if len(cleaned) > 120:
         parts = _SENTENCE_SPLIT_TITLE_RE.split(cleaned, maxsplit=1)

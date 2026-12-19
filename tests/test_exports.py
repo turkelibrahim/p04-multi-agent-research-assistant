@@ -78,3 +78,51 @@ def test_markdown_quality_lines_use_readable_names(app_config):
     text = "\n".join(report_quality_lines(bundle))
     assert "Geliştirme gerekli" in text and "Alt soru kapsamı" in text and "Kapsam puanı" in text
     assert "_" not in text  # ham alan adları (answered_sub_question_ratio vb.) görünmez
+
+
+def test_executive_pdf_omits_debug_metrics_and_cleans_prose_and_title(app_config, repo):
+    from p04_research.export.markdown_export import clean_report_prose, clean_report_title
+    from p04_research.models import ReportFindingItem, SourcedFact
+    from p04_research.workflow.report_items import report_items
+
+    assert clean_report_title("ankara bilim universitesı hakında bılgı ver bana") == "Ankara bilim üniversitesi"
+    assert "##" not in clean_report_prose("Meslek Yüksekokulu ## Meslek Yüksekokulu Bilgisayar Programcılığı")
+    assert "###" not in clean_report_prose("Hukuk Fakültesi öğrencisi ### Hukuk Fakültesi")
+
+    items = report_items(
+        [
+            ReportFindingItem(
+                claim_id="C1",
+                sq_id="SQ1",
+                statement="Üniversitede Mühendislik ve Mimarlık Fakültesi ile İnsan ve Toplum Bilimleri Fakültesi vardır.",
+                citation_ids=["S1"],
+            )
+        ],
+        "tr",
+        None,
+        question="Ankara Bilim Üniversitesi",
+    )
+    assert all(f.label != "Mimarlar" for f in items["key_facts"])
+
+    bundle, _, _ = execute_research_run(
+        question=DEMO_PRESETS[0].default_question_tr,
+        language="tr",
+        depth="standard",
+        mode="demo",
+        config=app_config,
+        repository=repo,
+    )
+    bundle.report.key_facts.append(SourcedFact(label="Mimarlar", value="İnsan, Toplum Bilimleri", source_ids=["S1"]))
+    pdf_bytes = render_report_pdf_bytes(bundle)
+    extracted = "\n".join(p.extract_text() or "" for p in PdfReader(BytesIO(pdf_bytes)).pages)
+    for forbidden in (
+        "answered_sub_question_ratio",
+        "coverage_points",
+        "score_cap_adjustment",
+        "Tahmini maliyet",
+        "Takip soruları",
+        "İlgili konular",
+        "Mimarlar",
+    ):
+        assert forbidden not in extracted
+    assert "Sayfa 1 /" in extracted
