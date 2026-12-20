@@ -10,7 +10,7 @@ from app import create_app
 from fastapi.testclient import TestClient
 
 from p04_research.config import AppConfig
-from p04_research.models import ClaimRecord, EvidenceChunk, SourceRecord
+from p04_research.models import AnalystOutput, ClaimRecord, EvidenceChunk, SourceRecord
 from p04_research.providers import LocalLLMProvider, ProviderError
 from p04_research.providers.live_extractive import ResilientLiveLLMProvider
 from p04_research.providers.local_llm import _LOCAL_MODEL_CACHE
@@ -155,6 +155,30 @@ def test_local_llm_independent_inference_test_and_offline_error():
     with pytest.raises(ProviderError) as exc_info:
         LocalLLMProvider(cfg, http_client=fail_client).independent_inference_test("Explain grounding.")
     assert exc_info.value.error_type == "network_error"
+
+
+def test_local_llm_keeps_valid_claim_when_same_batch_has_null_quote():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat_reply(json.dumps({"claims": [
+            {
+                "claim_id": "C1", "sq_id": "SQ1", "statement": "The war began in 1919.",
+                "initial_source_id": "S1", "initial_chunk_id": "E1",
+                "initial_quote": "The war began in 1919.",
+            },
+            {
+                "claim_id": "C2", "sq_id": "SQ1", "statement": "Unsupported statement.",
+                "initial_source_id": "S1", "initial_chunk_id": "E1",
+                "initial_quote": None,
+            },
+        ]}))
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen2.5:3b")
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    result, usage = LocalLLMProvider(cfg, http_client=client)._parse_structured(
+        "Extract claims.", "{}", AnalystOutput
+    )
+    assert [claim.claim_id for claim in result.claims] == ["C1"]
+    assert usage.model_calls == 1
 
 
 def test_resilient_provider_uses_local_llm_when_configured():

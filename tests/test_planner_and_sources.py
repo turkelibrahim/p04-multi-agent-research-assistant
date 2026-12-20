@@ -18,6 +18,12 @@ from p04_research.verification_rules import (
     evaluate_source_quality_and_relevance,
 )
 from p04_research.workflow.graph import execute_research_run
+from p04_research.workflow.nodes import _rector_lookup_subject
+
+
+def test_rector_lookup_subject_keeps_institution_name():
+    assert _rector_lookup_subject("ankara bilim üniversitesinin rektörü kim") == "ankara bilim üniversitesi"
+    assert _rector_lookup_subject("Kurtuluş Savaşı ne zaman oldu?") is None
 
 
 def test_long_turkish_title_preserved_without_ellipsis(app_config, repo):

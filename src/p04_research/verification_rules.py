@@ -27,6 +27,10 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _PCT_RE = re.compile(r"(?:%\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*%)")
 _PLAIN_NUM_RE = re.compile(r"\b\d+\b")
+_PERSON_NAME_RE = re.compile(
+    r"\b[A-ZÇĞİÖŞÜ][a-zçğıöşü]+\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+"
+    r"(?:\s+[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)?"
+)
 
 _INACCESSIBLE_MARKERS = (
     "403 forbidden",
@@ -84,6 +88,32 @@ def _fold_tr_ascii(text: str) -> str:
     """Türkçe karakterleri ve noktalı/noktasız 'ı/i' yazım farklarını eşleştirme için katlar."""
     nfc = unicodedata.normalize("NFC", text or "")
     return nfc.translate(_TR_ASCII_TABLE).lower()
+
+
+def is_rector_identity_question(question: str) -> bool:
+    folded = _fold_tr_ascii(question)
+    return bool(re.search(r"\brektor\w*\b", folded) and re.search(r"\bkim\b", folded))
+
+
+def rector_identity_name(statement: str, quote: str, question: str) -> str | None:
+    """Return a person's name only when the claim and its quote both name them."""
+    folded_statement = _fold_tr_ascii(statement)
+    folded_quote = _fold_tr_ascii(quote)
+    if "rektor" not in folded_statement:
+        return None
+    if "rektor vekili" in folded_quote and not (
+        "rektor vekili" in folded_statement or "vekaleten" in folded_statement
+    ):
+        return None
+    folded_question = _fold_tr_ascii(question)
+    for match in _PERSON_NAME_RE.finditer(statement):
+        name = match.group(0)
+        folded_name = _fold_tr_ascii(name)
+        if folded_name in folded_question or "universite" in folded_name:
+            continue
+        if folded_name in folded_quote:
+            return name
+    return None
 
 
 def normalize_tr_typos(text: str) -> str:
@@ -685,6 +715,14 @@ def enforce_verification_guardrails(
             )
             guardrail_notes.append(extra)
         else:
+            if is_rector_identity_question(research_question) and not rector_identity_name(
+                claim.statement, all_quote_text, research_question
+            ):
+                verdict = VerdictStatus.IRRELEVANT
+                extra = "Soru rektörün kimliğini soruyor; alıntı rektörün adını doğrulamıyor."
+                rationale = f"{rationale} {extra}".strip()
+                missing_info = missing_info or extra
+                guardrail_notes.append(extra)
             # C7: Soru cümlesi veya uzak gelecek projeksiyonu
             q_err = _is_question_or_distant_projection(claim.statement, all_quote_text, research_question)
             if q_err:
