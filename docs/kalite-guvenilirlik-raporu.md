@@ -1,3 +1,5 @@
+> Arşiv raporu. Buradaki özellikler ve test sonuçları önceki sürüme aittir. [Güncel kapsam](../README.md)
+
 # Araştırma Kalitesi ve Güvenilirlik — Kabul Raporu
 
 Tarih: 2026-12-20/21 · Bu tarihlerdeki koşuların tarihsel kalite raporu.
