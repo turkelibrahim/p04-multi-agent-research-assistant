@@ -20,9 +20,16 @@ function chooseTheme(theme) {
   try { localStorage.setItem("p04.theme", theme); } catch { /* Session-only in restricted browsers. */ }
 }
 
-try { applyTheme(localStorage.getItem("p04.theme")); } catch { applyTheme("light"); }
+const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+function syncTheme() {
+  let saved;
+  try { saved = localStorage.getItem("p04.theme") || localStorage.getItem("p04_theme"); } catch {}
+  applyTheme(saved || (systemTheme.matches ? "dark" : "light"));
+}
+syncTheme();
+systemTheme.addEventListener?.("change", syncTheme);
 window.addEventListener("storage", event => {
-  if (event.key === "p04.theme" || event.key === null) applyTheme(event.newValue);
+  if (["p04.theme", "p04_theme", null].includes(event.key)) syncTheme();
 });
 document.addEventListener("click", event => {
   if (event.target.closest("#theme-toggle")) {

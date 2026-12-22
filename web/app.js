@@ -4,8 +4,9 @@ const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
   config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
-  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
+  runs: [], filter: "", historyPage: 1, connectionsOpen: false, run: null, route: "/", revision: 0, preset: null, parent: null,
 };
+const historyPageSize = 5;
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[c]));
@@ -13,6 +14,11 @@ const tr = (turkish, english) => state.draft.language === "en" ? english : turki
 const name = () => tr("Araştırma Asistanı", "Research Assistant");
 const route = () => location.hash.slice(1) || "/";
 const runLink = (id, tab = "") => "#/run/" + encodeURIComponent(id) + (tab ? "/" + tab : "");
+const viewedRunTab = id => {
+  const path = route().split("?")[0];
+  const base = "/run/" + encodeURIComponent(id);
+  return path === base ? "report" : path.startsWith(base + "/") ? path.slice(base.length + 1) : null;
+};
 const tag = (label, kind = "") => `<span class="pill ${kind}">${h(label)}</span>`;
 const announce = (message) => { document.querySelector("#announcement").textContent = message; };
 const modeName = (mode) => mode === "live" ? tr("Canlı", "Live") : "Demo";
@@ -30,30 +36,34 @@ async function api(path, options) {
 function renderSidebar() {
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
   sidebar.innerHTML = `<div class="brand-row"><a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
-    <button type="button" id="theme-toggle" data-dark="${tr("Karanlık temaya geç","Switch to dark theme")}" data-light="${tr("Aydınlık temaya geç","Switch to light theme")}">
+    <button type="button" id="theme-toggle" data-toggle-theme data-dark="${tr("Karanlık temaya geç","Switch to dark theme")}" data-light="${tr("Aydınlık temaya geç","Switch to light theme")}">
       <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
         <path class="moon" d="M21 13a9 9 0 1 1-10-10 7.5 7.5 0 0 0 10 10Z"/>
         <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
       </svg>
     </button></div>
     ${typeof mainNav === "function" ? mainNav() : ""}
-    <div id="background-run" role="status" hidden></div>
+    <div id="background-research" role="status" hidden></div>
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
-    <div class="history" id="history-list"></div><div class="sidebar-footer" hidden>
-      <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
+    <div class="history" id="history-list"></div>
+    <nav class="history-pagination" id="history-pagination" aria-label="${tr("Geçmiş sayfaları", "History pages")}"></nav>
+    <div class="sidebar-footer" hidden>
+      <button type="button" class="sidebar-footer-title" data-toggle-connections aria-expanded="${Boolean(state.connectionsOpen)}" aria-controls="connection-summary">
+        <span>${tr("Bağlantılar", "Connections")}</span><span class="sidebar-footer-chevron" aria-hidden="true">›</span>
+      </button><div class="row" id="connection-summary" ${state.connectionsOpen ? "" : "hidden"}></div>
     </div>`;
-  applyTheme(document.documentElement.dataset.theme);
+  if (typeof applyTheme === "function") applyTheme(document.documentElement.dataset.theme);
   renderHistory();
   renderConnections();
 }
 
 function renderBackgroundRun() {
-  const panel = document.querySelector("#background-run");
+  const panel = document.querySelector("#background-research");
   if (!panel) return;
   const job = state.activeJob;
-  panel.hidden = !job || (job.run_id && route() === "/run/" + job.run_id);
+  panel.hidden = !job || (job.run_id && viewedRunTab(job.run_id) !== null);
   if (panel.hidden) return;
-  const title = job.status === "completed" ? tr("Rapor hazır", "Report ready")
+  const title = job.status === "completed" ? tr("Araştırma tamamlandı · Rapor hazır", "Research complete · Report ready")
     : job.status === "failed" ? tr("Araştırma tamamlanamadı", "Research failed")
     : job.status === "unknown" ? tr("Durum alınamadı", "Status unavailable")
     : job.status === "cancelled" ? tr("Araştırma durduruldu", "Research stopped")
@@ -72,7 +82,10 @@ function renderHistory() {
   const records = state.runs.filter(item => [item.display_title, item.question].some(
     value => String(value || "").toLocaleLowerCase(locale()).includes(filter),
   ));
-  list.innerHTML = records.map(item => {
+  const totalPages = Math.max(1, Math.ceil(records.length / historyPageSize));
+  state.historyPage = Math.min(Math.max(1, state.historyPage), totalPages);
+  const pageRecords = records.slice((state.historyPage - 1) * historyPageSize, state.historyPage * historyPageSize);
+  list.innerHTML = pageRecords.map(item => {
     const date = new Date(item.started_at).toLocaleDateString(locale());
     const heading = date === day ? "" : `<strong class="history-date">${h(date)}</strong>`;
     day = date;
@@ -81,6 +94,16 @@ function renderHistory() {
       ${h(item.display_title)}<small>${modeName(item.mode)} · ${item.supported_claim_count} ${tr("bulgu", "findings")}
       · ${item.quality_score == null ? "—" : h(item.quality_score + "/100")}</small></a>`;
   }).join("") || `<small>${tr("Araştırma bulunamadı.", "No research found.")}</small>`;
+  const pagination = document.querySelector("#history-pagination");
+  if (!pagination) return;
+  if (totalPages === 1) { pagination.innerHTML = ""; return; }
+  const first = Math.max(1, Math.min(state.historyPage - 2, totalPages - 4));
+  const pages = Array.from({length: Math.min(5, totalPages)}, (_, i) => first + i);
+  const button = (page, label, accessibleLabel = label, disabled = false) =>
+    `<button type="button" data-history-page="${page}" aria-label="${h(accessibleLabel)}" ${disabled ? "disabled" : ""} ${page === state.historyPage && !disabled ? 'aria-current="page"' : ""}>${h(label)}</button>`;
+  pagination.innerHTML = button(state.historyPage - 1, "‹", tr("Önceki sayfa", "Previous page"), state.historyPage === 1)
+    + pages.map(page => button(page, String(page))).join("")
+    + button(state.historyPage + 1, "›", tr("Sonraki sayfa", "Next page"), state.historyPage === totalPages);
 }
 
 function renderConnections() {
@@ -420,6 +443,7 @@ document.addEventListener("submit", event => {
 document.addEventListener("input", event => {
   if (event.target.id === "history-search") {
     state.filter = event.target.value;
+    state.historyPage = 1;
     renderHistory();
   }
   if (event.target.id === "question") {
@@ -429,6 +453,13 @@ document.addEventListener("input", event => {
   }
 });
 
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-history-page]");
+  if (!button || button.disabled) return;
+  state.historyPage = Number(button.dataset.historyPage);
+  renderHistory();
+  document.querySelector(`[data-history-page="${state.historyPage}"]`)?.focus();
+});
 document.addEventListener("change", event => {
   const form = event.target.closest("#research");
   if (!form) return;
@@ -464,6 +495,14 @@ document.addEventListener("change", event => {
 });
 
 document.addEventListener("click", event => {
+  const toggleConnections = event.target.closest("[data-toggle-connections]");
+  if (toggleConnections) {
+    state.connectionsOpen = !state.connectionsOpen;
+    toggleConnections.setAttribute("aria-expanded", String(state.connectionsOpen));
+    const summary = document.querySelector("#connection-summary");
+    if (summary) summary.hidden = !state.connectionsOpen;
+    return;
+  }
   if (event.target.closest("#skip-link")) {
     event.preventDefault();
     main.focus();
@@ -578,22 +617,22 @@ async function recoverStream(job) {
       result = await api("/api/runs/" + encodeURIComponent(job.run_id));
     } catch {
       job.reconnecting = true;
-      if (route() === "/run/" + job.run_id) showProgress(job);
+      if (viewedRunTab(job.run_id) !== null) showProgress(job);
       continue;
     }
     lastContact = Date.now();
     if (!result.job) {
       job.status = "completed";
-      if (route() === "/run/" + job.run_id) showRun(result);
+      if (viewedRunTab(job.run_id) !== null) showRun(result, viewedRunTab(job.run_id));
       void refreshRuns();
       return;
     }
     Object.assign(job, result.job, {reconnecting:false});
-    if (route() === "/run/" + job.run_id) showProgress(job);
+    if (viewedRunTab(job.run_id) !== null) showProgress(job);
     if (!["running", "stopping"].includes(job.status)) return;
   }
   job.status = "unknown";
-  if (route() === "/run/" + job.run_id) showError(new Error(tr("Durum alınamadı.", "Status unavailable.")));
+  if (viewedRunTab(job.run_id) !== null) showError(new Error(tr("Durum alınamadı.", "Status unavailable.")));
 }
 
 async function startResearch(draft) {
@@ -644,16 +683,16 @@ async function startResearch(draft) {
         } else if (event.type === "complete") {
           done = true;
           job.status = "completed";
-          if (route() === "/run/" + job.run_id) showRun(event.data, "report");
+          if (viewedRunTab(job.run_id) !== null) showRun(event.data, viewedRunTab(job.run_id));
           void refreshRuns();
         } else if (event.type === "cancelled" || event.type === "error") {
           done = true;
           job.status = event.type === "error" ? "failed" : "cancelled";
           job.message = event.message;
-          if (route() === "/run/" + job.run_id) showProgress(job);
+          if (viewedRunTab(job.run_id) !== null) showProgress(job);
         }
       }
-      if (!done && (job.run_id ? route() === "/run/" + job.run_id : stillLaunchingHere())) showProgress(job);
+      if (!done && (job.run_id ? viewedRunTab(job.run_id) !== null : stillLaunchingHere())) showProgress(job);
     }
     if (!done) throw new Error(tr("Akış tamamlanmadan kapandı.", "The stream ended early."));
     await reader.cancel().catch(() => {});
@@ -674,7 +713,7 @@ async function startResearch(draft) {
       document.querySelector("#question")?.focus();
     }
   } finally {
-    if (job.run_id && route() === "/run/" + job.run_id) state.activeJob = null;
+    if (job.run_id && viewedRunTab(job.run_id) !== null) state.activeJob = null;
     renderBackgroundRun();
     state.streaming = null;
     state.launching = false;
