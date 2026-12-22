@@ -34,6 +34,8 @@ Tüm veriler yerel **SQLite** veritabanında (şema v8; yükseltme öncesi otoma
 | **Kapsam: Web / Akademik / Hibrit** | Ana sayfada "Araştırma kapsamı" | Akademik: arXiv + Semantic Scholar + Crossref; hibrit: Tavily + akademik |
 | **Paralel ajanlar** | Planlayıcı seçer veya "Gelişmiş seçenekler → Ajanlar" | Eşzamanlılık: `SEARCH_CONCURRENCY`, `EVREN_CONCURRENCY`, `LOCAL_LLM_CONCURRENCY` |
 | **Plan onayı (HITL)** | "Başlamadan önce araştırma planını incele" kutusu | Alt soruları düzenle / ekle / sil, sonra onayla; işaretlenmezse otomatik mod |
+| **Arka planda araştırma** | Araştırma başladıktan sonra sol menüdeki diğer sayfalara geçin | Çalışma sürer; yan menüdeki durum bağlantısıyla ilerlemeye veya tamamlanan rapora dönün |
+| **Geçmiş sayfaları** | Sol menü → *Geçmişte ara* listesinin altı | Her sayfada 5 araştırma; sayfa numaraları ve önceki/sonraki düğmeleri |
 | **PDF + RAG** | Sol menü → *Yüklenen belgeler* | Gömme: Ollama `nomic-embed-text` (yoksa sözcüksel yedek); taranmış sayfalar için **isteğe bağlı yerel OCR** (`pip install -e ".[ocr]"`, yüklemede *OCR uygula*) |
 | **Makale karşılaştırma** | Rapor → *Makaleler ve karşılaştırma* | Her hücre kaynaktan birebir alıntıyla doğrulanır; CSV/JSON dışa aktarım |
 | **Doğrulama ve insan etiketi** | Rapor → *Doğrulama* | Verified / Partially Supported / Unsupported / Conflicting; kaynak güvenilirliği ayrı eksen |
