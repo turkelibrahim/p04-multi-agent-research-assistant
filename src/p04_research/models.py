@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class RunLanguage(StrEnum):
@@ -54,6 +54,8 @@ class EvidenceLevel(StrEnum):
 
 class SourceType(StrEnum):
     ACADEMIC_PEER_REVIEWED = "academic_peer_reviewed"
+    ACADEMIC_PREPRINT = "academic_preprint"
+    UPLOADED_DOCUMENT = "uploaded_document"
     OFFICIAL_INSTITUTION = "official_institution"
     RESEARCH_ORG_REPORT = "research_org_report"
     CORPORATE_PRIMARY_DATA = "corporate_primary_data"
@@ -77,6 +79,7 @@ class SubQuestion(BaseModel):
     scope_note: str = ""
     search_intent: str = ""
     required_evidence: str = ""
+    assigned_agents: list[str] = Field(default_factory=list)
     status: SubQuestionStatus = SubQuestionStatus.UNANSWERED
     findings: list[str] = Field(default_factory=list)
     remaining_gaps: list[str] = Field(default_factory=list)
@@ -103,6 +106,39 @@ class SearchRoundRecord(BaseModel):
     error_message: str | None = None
 
 
+class ResearchMode(StrEnum):
+    WEB = "web"
+    ACADEMIC = "academic"
+    HYBRID = "hybrid"
+
+
+class SourceCategory(StrEnum):
+    WEB = "web"
+    ACADEMIC = "academic"
+    UPLOADED_DOCUMENT = "uploaded_document"
+
+
+class AcademicMetadata(BaseModel):
+    """Akademik kaynak üst verisi: yalnızca API'den (arXiv/Semantic Scholar/Crossref) gelen değerler."""
+
+    title: str = ""
+    authors: list[str] = Field(default_factory=list)
+    year: int | None = None
+    doi: str | None = None
+    venue: str = ""
+    abstract: str = ""
+    url: str = ""
+    pdf_url: str | None = None
+    arxiv_id: str | None = None
+    s2_paper_id: str | None = None
+    citation_count: int | None = None
+    # abstract_only | full_text | metadata_only | page_text (yüklenen PDF sayfası)
+    content_scope: str = "abstract_only"
+    found_in: list[str] = Field(default_factory=list)  # arxiv | semantic_scholar | crossref | uploaded
+    document_id: str | None = None
+    page_number: int | None = None
+
+
 class SourceRecord(BaseModel):
     source_id: str
     url: str
@@ -126,6 +162,10 @@ class SourceRecord(BaseModel):
     is_accessible: bool = True
     content_fingerprint: str = ""
     duplicate_of_source_id: str | None = None
+    source_category: SourceCategory = SourceCategory.WEB
+    academic: AcademicMetadata | None = None
+    injection_flags: list[str] = Field(default_factory=list)
+    found_by_agent: str = ""
 
 
 class EvidenceChunk(BaseModel):
@@ -256,6 +296,62 @@ class TimelineEntry(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
 
 
+class ClaimStatusItem(BaseModel):
+    """İddia doğruluğu (kanıt eşleşmesi) — kaynak güvenilirliğinden ayrı değerlendirilir."""
+
+    claim_id: str
+    statement: str
+    status: str  # verified | partially_supported | unsupported | conflicting
+    verdict: str
+    quote_match: float = 0.0  # iddia ile destekleyici alıntı arasındaki terim örtüşmesi (0-1)
+    quote_found_verbatim: bool = False
+    source_ids: list[str] = Field(default_factory=list)
+    source_credibility: float | None = None  # kaynak güvenilirliği (ayrı eksen)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class SupportGroup(BaseModel):
+    group_id: str
+    sq_id: str
+    theme: str
+    claim_ids: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+
+
+class ConflictAnalysisItem(BaseModel):
+    conflict_id: str
+    sq_id: str
+    claim_ids: list[str] = Field(default_factory=list)
+    summary: str
+    side_a_source_ids: list[str] = Field(default_factory=list)
+    side_b_source_ids: list[str] = Field(default_factory=list)
+    side_a_quote: str = ""
+    side_b_quote: str = ""
+    possible_causes: list[str] = Field(default_factory=list)  # yalnızca kaynak üst verisine dayalı
+    cause_basis: str = ""
+
+
+class ResearchGapItem(BaseModel):
+    gap_id: str
+    description: str
+    basis: str  # unanswered_sub_question | insufficient_evidence | single_source | conflict_unresolved | coverage
+    evidence_strength: str = "weak"  # weak | moderate — kesin boşluk iddiası yapılmaz
+    related_sq_ids: list[str] = Field(default_factory=list)
+    related_source_ids: list[str] = Field(default_factory=list)
+    suggested_question: str = ""
+
+
+class AgentRunSummary(BaseModel):
+    agent: str
+    queries: list[str] = Field(default_factory=list)
+    sub_question_ids: list[str] = Field(default_factory=list)
+    status: str = "completed"  # completed | failed | skipped
+    sources_found: int = 0
+    search_calls: int = 0
+    duration_ms: int = 0
+    error: str | None = None
+
+
 class FinalReport(BaseModel):
     title: str
     language: RunLanguage
@@ -281,6 +377,13 @@ class FinalReport(BaseModel):
     quality_score: int | None = None
     quality_breakdown: dict[str, int | float] = Field(default_factory=dict)
     quality_notes: list[str] = Field(default_factory=list)
+    support_groups: list[SupportGroup] = Field(default_factory=list)
+    conflict_analysis: list[ConflictAnalysisItem] = Field(default_factory=list)
+    research_gaps: list[ResearchGapItem] = Field(default_factory=list)
+    future_questions: list[str] = Field(default_factory=list)
+    gap_evidence_note: str = ""
+    claim_statuses: list[ClaimStatusItem] = Field(default_factory=list)
+    agent_summary: list[AgentRunSummary] = Field(default_factory=list)
 
 
 class RunMetadata(BaseModel):
@@ -313,6 +416,9 @@ class RunMetadata(BaseModel):
     fallback_reason: str | None = None
     error_type: str | None = None
     error_message: str | None = None
+    research_mode: ResearchMode = ResearchMode.WEB
+    plan_origin: str = "auto"  # auto | user_approved
+    llm_provider: str | None = None  # evren | local_llm (demo için None)
 
 
 class RunBundle(BaseModel):
@@ -341,15 +447,38 @@ class ClaimProvenanceView(BaseModel):
 # --- LLM Yapılandırılmış Çıktı Sözleşmeleri (serbest dict içermez) ---
 
 
-class PlannedSubQuestionLLM(BaseModel):
+class _LLMContract(BaseModel):
+    """Model çıktısı sözleşmelerinin tabanı.
+
+    Küçük yerel modeller isteğe bağlı metin alanlarına sıkça ``null`` yazar (ör. ``"numeric_context": null``).
+    Varsayılanı olan ve ``None`` kabul etmeyen alanlarda ``null`` değeri yok sayılıp varsayılan kullanılır;
+    böylece tek bir boş alan yüzünden tüm doğrulama yanıtı reddedilmez. Zorunlu alanlar yine zorunludur.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_null_defaults(cls, data):
+        if isinstance(data, dict):
+            fields = cls.model_fields
+            return {
+                key: value for key, value in data.items()
+                if not (value is None and key in fields and not fields[key].is_required()
+                        and fields[key].default is not None)
+            }
+        return data
+
+
+
+class PlannedSubQuestionLLM(_LLMContract):
     sq_id: str
     text: str
     scope_note: str = ""
     search_intent: str = ""
     required_evidence: str = ""
+    assigned_agents: list[str] = Field(default_factory=list)
 
 
-class PlannerOutput(BaseModel):
+class PlannerOutput(_LLMContract):
     plan_summary: str
     scope_notes: str = ""
     research_purpose: str = ""
@@ -359,7 +488,7 @@ class PlannerOutput(BaseModel):
     initial_queries: list[str]
 
 
-class ExtractedClaimLLM(BaseModel):
+class ExtractedClaimLLM(_LLMContract):
     claim_id: str
     sq_id: str
     statement: str
@@ -370,11 +499,11 @@ class ExtractedClaimLLM(BaseModel):
     explanatory_note: str | None = None
 
 
-class AnalystOutput(BaseModel):
+class AnalystOutput(_LLMContract):
     claims: list[ExtractedClaimLLM]
 
 
-class VerifierEvidenceLLM(BaseModel):
+class VerifierEvidenceLLM(_LLMContract):
     source_id: str
     chunk_id: str
     quote: str
@@ -383,7 +512,7 @@ class VerifierEvidenceLLM(BaseModel):
     explanatory_note: str | None = None
 
 
-class VerifiedClaimLLM(BaseModel):
+class VerifiedClaimLLM(_LLMContract):
     claim_id: str
     verdict: VerdictStatus
     rationale: str
@@ -395,16 +524,33 @@ class VerifiedClaimLLM(BaseModel):
     evidence_items: list[VerifierEvidenceLLM] = Field(default_factory=list)
 
 
-class VerifierOutput(BaseModel):
+class VerifierOutput(_LLMContract):
     verifications: list[VerifiedClaimLLM]
 
 
-class SubQuestionUpdateLLM(BaseModel):
+class SubQuestionUpdateLLM(_LLMContract):
     sq_id: str
     status: SubQuestionStatus
 
 
-class ReporterSynthesisOutput(BaseModel):
+class DirectAnswerLLM(_LLMContract):
+    """Yerel modelin kısa yanıt sözleşmesi: 4K bağlamda tam rapor şeması yerine yalnızca yanıt metni."""
+
+    short_answer: str
+
+
+class TranslatedStatementLLM(_LLMContract):
+    index: int
+    text: str
+
+
+class TranslationOutput(_LLMContract):
+    """Destekli iddiaların rapor diline sadık çevirisi (alıntılar özgün dilinde kalır)."""
+
+    items: list[TranslatedStatementLLM] = Field(default_factory=list)
+
+
+class ReporterSynthesisOutput(_LLMContract):
     title: str
     short_answer: str
     key_facts: list[SourcedFact] = Field(default_factory=list)

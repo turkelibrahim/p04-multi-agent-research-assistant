@@ -44,14 +44,32 @@ def estimate_cost_usd(
     return round((prompt_tokens * input_price + completion_tokens * output_price) / 1_000_000, 6)
 
 
+def build_agent_providers(config: AppConfig, research_mode: str) -> dict[str, SearchProvider]:
+    """Canlı modda her uzman ajana ayrı sağlayıcı örneği verir (sayaçlar ve hız sınırları ajan başınadır)."""
+    from p04_research.providers.academic_search import AcademicSearchProvider
+
+    providers: dict[str, SearchProvider] = {
+        "web": TavilySearchProvider(config),
+        "technical": TavilySearchProvider(config),
+        "academic": AcademicSearchProvider(config),
+        "evidence": AcademicSearchProvider(config) if research_mode == "academic" else TavilySearchProvider(config),
+    }
+    if config.research_options.document_ids:
+        from p04_research.rag.retrieval import DocumentSearchProvider
+
+        providers["documents"] = DocumentSearchProvider(config, list(config.research_options.document_ids))
+    return providers
+
+
 def build_research_graph(
     config: AppConfig,
     llm_provider: LLMProvider,
     search_provider: SearchProvider,
     on_event: EventCallback | None = None,
+    agent_providers: dict[str, SearchProvider] | None = None,
 ):
     """Beş araştırma düğümü, koşullu yönlendirici ve Quality Gate içeren LangGraph StateGraph nesnesini derler."""
-    nodes = make_nodes(config, llm_provider, search_provider, on_event=on_event)
+    nodes = make_nodes(config, llm_provider, search_provider, on_event=on_event, agent_providers=agent_providers)
 
     def route_after_planner(state: ResearchGraphState) -> str:
         if state["fatal_error_message"] or not state["pending_queries"]:
@@ -160,6 +178,8 @@ def execute_research_run(
     preset_key: str | None = None,
     run_id: str | None = None,
     parent_run_id: str | None = None,
+    approved_plan: dict | None = None,
+    agent_providers: dict[str, SearchProvider] | None = None,
 ) -> tuple[RunBundle, bool, str | None]:
     """Soruyu doğrular, LangGraph akışını çalıştırır ve sonucu isteğe bağlı SQLite'a kaydeder."""
     cfg = config or AppConfig()
@@ -185,6 +205,8 @@ def execute_research_run(
         except (sqlite3.Error, OSError):
             pass
 
+    # Demo modu sabit kurgusal senaryolarla çalışır; akademik/hibrit arama yalnızca canlı modda yapılır
+    research_mode = cfg.research_options.research_mode if mode_val == "live" else "web"
     if llm_provider is None or search_provider is None:
         if mode_val == "demo":
             demo = MockDemoProvider(cleaned_q, preset_key)
@@ -192,7 +214,9 @@ def execute_research_run(
             search_provider = search_provider or demo
         else:
             llm_provider = llm_provider or ResilientLiveLLMProvider(cfg)
-            search_provider = search_provider or TavilySearchProvider(cfg)
+            if search_provider is None:
+                agent_providers = agent_providers or build_agent_providers(cfg, research_mode)
+                search_provider = agent_providers.get("web") or TavilySearchProvider(cfg)
 
     if cfg.llm_provider == "local_llm":
         llm_label = cfg.local_llm_model or "Local LLM (otomatik model)"
@@ -246,9 +270,19 @@ def execute_research_run(
         "quality_passed": True,
         "research_quality": "high",
         "report": None,
+        "research_mode": research_mode,
+        "active_agents": [],
+        "agent_tasks": [],
+        "agent_summary": [],
+        "follow_up_agent": None,
+        "search_api_requests": 0,
+        "plan_origin": "user_approved" if approved_plan else "auto",
+        "approved_plan": approved_plan,
     }
 
-    compiled = build_research_graph(cfg, llm_provider, search_provider, on_event=on_event)
+    compiled = build_research_graph(
+        cfg, llm_provider, search_provider, on_event=on_event, agent_providers=agent_providers,
+    )
     final_state = compiled.invoke(initial_state)
 
     finished_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -300,7 +334,16 @@ def execute_research_run(
         fallback_reason=fallback_reason,
         error_type=final_state["fatal_error_type"],
         error_message=final_state["fatal_error_message"],
+        research_mode=research_mode,
+        plan_origin=final_state.get("plan_origin", "auto"),
+        llm_provider=None if mode_val == "demo" else cfg.llm_provider,
     )
+
+    report = final_state["report"]
+    if report is not None:
+        from p04_research.models import AgentRunSummary
+
+        report.agent_summary = [AgentRunSummary.model_validate(a) for a in final_state.get("agent_summary", [])]
 
     bundle = RunBundle(
         metadata=metadata,

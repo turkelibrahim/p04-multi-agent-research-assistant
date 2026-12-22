@@ -177,7 +177,10 @@ def test_local_llm_keeps_valid_claim_when_same_batch_has_null_quote():
     result, usage = LocalLLMProvider(cfg, http_client=client)._parse_structured(
         "Extract claims.", "{}", AnalystOutput
     )
-    assert [claim.claim_id for claim in result.claims] == ["C1"]
+    # Alıntısız iddia ayrıştırmada elenmez; iş akışı onu gerçek bir kaynak cümlesine sabitleyemezse eler
+    # (bkz. test_quality_reliability.test_claim_without_quote_is_anchored_to_real_sentence_or_dropped)
+    assert [claim.claim_id for claim in result.claims] == ["C1", "C2"]
+    assert result.claims[0].initial_quote == "The war began in 1919." and result.claims[1].initial_quote == ""
     assert usage.model_calls == 1
 
 
@@ -327,3 +330,118 @@ def test_local_llm_errors_never_say_evren_and_backfills_verbatim_quote():
     assert [v.claim_id for v in out.verifications] == ["C1", "C2"]
     assert len(out.verifications[0].evidence_items) == 1
     assert out.verifications[0].evidence_items[0].quote == "Birebir alıntı kanıtı burada yer alır"
+
+
+_PLAN_JSON = json.dumps(
+    {"plan_summary": "p", "sub_questions": [{"sq_id": "SQ1", "text": "Ana soru?"}], "initial_queries": ["q"]}
+)
+
+
+def test_local_llm_disables_reasoning_for_thinking_models_by_default():
+    """qwen3 gibi düşünen modellerde akıl yürütme çıktı bütçesini tüketip JSON'u kesiyordu."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _chat_reply(_PLAN_JSON)
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen3:4b")
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    LocalLLMProvider(cfg, http_client=client).plan("Soru?", "tr", "fast", 1)
+    assert bodies[0]["reasoning_effort"] == "none"
+    assert "chat_template_kwargs" not in bodies[0]
+
+
+def test_local_llm_drops_reasoning_field_when_server_rejects_it():
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(400, json={"error": "unknown field: reasoning_effort"})
+        return _chat_reply(_PLAN_JSON)
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen2.5:3b")
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    plan, usage = LocalLLMProvider(cfg, http_client=client).plan("Soru?", "tr", "fast", 1)
+    assert plan.sub_questions and "reasoning_effort" not in bodies[-1]
+    assert bodies[-1]["response_format"] == {"type": "json_object"}  # biçim modu düşürülmedi
+    assert usage.model_calls == 1
+
+
+def test_local_llm_thinking_can_be_enabled_by_user():
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _chat_reply(_PLAN_JSON)
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen3:4b", local_llm_thinking=True)
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    LocalLLMProvider(cfg, http_client=client).plan("Soru?", "tr", "fast", 1)
+    assert "reasoning_effort" not in bodies[0]
+
+
+def _probe_client(capabilities: list[str], bodies: list[dict], shows: list[str]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            shows.append(json.loads(request.content)["model"])
+            return httpx.Response(200, json={"capabilities": capabilities})
+        bodies.append(json.loads(request.content))
+        return _chat_reply(_PLAN_JSON)
+
+    return httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.real_thinking_probe
+def test_thinking_capable_local_model_gets_schema_constrained_output():
+    """qwen3 (düşünme kapalı) json_object modunda girdiyi yankılıyordu; şema kısıtlı çıktı kullanılır."""
+    bodies: list[dict] = []
+    shows: list[str] = []
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen3:4b")
+    prov = LocalLLMProvider(cfg, http_client=_probe_client(["completion", "tools", "thinking"], bodies, shows))
+    prov.plan("Soru?", "tr", "fast", 1)
+    prov.plan("Soru 2?", "tr", "fast", 1)
+    assert all(b["response_format"]["type"] == "json_schema" for b in bodies)
+    assert bodies[0]["response_format"]["json_schema"]["name"] == "PlannerOutput"
+    assert shows == ["qwen3:4b"]  # yetenek bilgisi önbelleğe alınır
+
+
+@pytest.mark.real_thinking_probe
+def test_non_thinking_local_model_keeps_json_object_mode():
+    bodies: list[dict] = []
+    shows: list[str] = []
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen2.5:3b")
+    prov = LocalLLMProvider(cfg, http_client=_probe_client(["completion", "tools"], bodies, shows))
+    prov.plan("Soru?", "tr", "fast", 1)
+    assert bodies[0]["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.real_thinking_probe
+def test_capability_probe_failure_keeps_current_behaviour():
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            return httpx.Response(404, json={"error": "not found"})
+        bodies.append(json.loads(request.content))
+        return _chat_reply(_PLAN_JSON)
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="some-model")
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    LocalLLMProvider(cfg, http_client=client).plan("Soru?", "tr", "fast", 1)
+    assert bodies[0]["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize("status", [404, 429, 500, 503])
+def test_local_llm_http_errors_never_mention_evren(status):
+    """Yerel sağlayıcı hataları EVREN adıyla etiketlenmemeli (K12 koşusunda 'EVREN sunucusu … HTTP 500' görüldü)."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": "boom"})
+
+    cfg = AppConfig(llm_provider="local_llm", local_llm_model="qwen2.5:3b")
+    client = httpx.Client(base_url="http://127.0.0.1:11434/v1/", transport=httpx.MockTransport(handler))
+    with pytest.raises(ProviderError) as info:
+        LocalLLMProvider(cfg, http_client=client).plan("Soru?", "tr", "fast", 1)
+    assert "EVREN" not in str(info.value) and "Yerel LLM" in str(info.value)

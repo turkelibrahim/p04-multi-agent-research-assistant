@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from p04_research.models import (
+    AcademicMetadata,
     AnalystOutput,
     ClaimRecord,
     EvidenceChunk,
@@ -60,6 +61,8 @@ class RawSearchItem:
     retrieval_method: str = "search_snippet"
     source_type: SourceType | None = None
     is_accessible: bool = True
+    source_category: str = "web"  # web | academic | uploaded_document
+    academic: AcademicMetadata | None = None
 
 
 @dataclass(slots=True)
@@ -67,6 +70,8 @@ class SearchResponse:
     query: str
     items: list[RawSearchItem] = field(default_factory=list)
     search_calls: int = 1
+    warnings: list[str] = field(default_factory=list)  # kısmi hata (ör. bir akademik API 429 döndü)
+    api_requests: int | None = None  # gerçek HTTP istek sayısı (akademik aramada API başına)
 
 
 class LLMProvider(Protocol):

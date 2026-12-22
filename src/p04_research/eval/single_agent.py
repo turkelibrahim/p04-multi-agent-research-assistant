@@ -11,7 +11,6 @@ from p04_research.config import AppConfig
 from p04_research.eval.benchmark_dataset import BenchmarkCase
 from p04_research.eval.metrics import EvalClaimItem, EvalRunRecord
 from p04_research.models import VerdictStatus
-from p04_research.providers.evren_llm import EvrenLLMProvider
 
 
 class SingleAgentClaimLLM(BaseModel):
@@ -83,25 +82,29 @@ def run_single_agent_offline(case: BenchmarkCase) -> EvalRunRecord:
         search_calls=1,
         sources_by_id=sources_by_id,
         claims=claims,
+        gold_claims=[(c.statement, c.verdict.value) for c in case.claims],
     )
 
 
-def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunRecord:
-    """Aynı EVREN modeli ve sabit kaynaklarla tek çağrılı tek ajan koşumu."""
+def run_single_agent_live(case: BenchmarkCase, config: AppConfig, provider: str | None = None) -> EvalRunRecord:
+    """Çok ajanlı sistemle aynı sağlayıcı/model ve aynı sabit kaynaklarla tek çağrılı tek ajan koşumu.
+
+    Tek ajan, kaynakları tek geçişte okuyup iddia + alıntı üretir; ayrı denetçi, takip turu veya programatik
+    koruma yoktur. İddiaları kullanıcıya bulgu olarak sunduğu için tümü "asserted" sayılır.
+    """
+    from p04_research.providers.llm_factory import make_llm, provider_available
+
     t0 = time.monotonic()
     sources_by_id = {f"S{idx + 1}": src.content for idx, src in enumerate(case.sources)}
-    if not config.has_llm_key():
+    gold = [(c.statement, c.verdict.value) for c in case.claims]
+    ok, reason = provider_available(config, provider)
+    if not ok:
         return EvalRunRecord(
-            case_id=case.case_id,
-            method="single_agent",
-            status="failed",
-            duration_ms=0,
-            model_calls=0,
-            search_calls=1,
-            sources_by_id=sources_by_id,
+            case_id=case.case_id, method="single_agent", status="failed", duration_ms=0, model_calls=0,
+            search_calls=1, sources_by_id=sources_by_id, gold_claims=gold, error=reason,
         )
 
-    provider = EvrenLLMProvider(config)
+    llm = make_llm(config, provider)
     payload = json.dumps(
         {
             "question": case.question,
@@ -113,7 +116,7 @@ def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunReco
         ensure_ascii=False,
     )
     try:
-        parsed, _ = provider._parse_structured(
+        parsed, usage = llm._parse_structured(
             "Answer the question in one pass using only the provided sources. "
             "Extract claims with cited_source_ids (e.g. ['S1']), quoted_source_id, and verbatim quoted_text.",
             payload,
@@ -126,29 +129,19 @@ def run_single_agent_live(case: BenchmarkCase, config: AppConfig) -> EvalRunReco
                 cited_source_ids=c.cited_source_ids,
                 quoted_text=c.quoted_text,
                 quoted_source_id=c.quoted_source_id,
-                verdict="supported",
+                verdict="unverified_single_pass",
+                asserted=True,
             )
             for c in parsed.claims
         ]
-        dur = int((time.monotonic() - t0) * 1000)
         return EvalRunRecord(
-            case_id=case.case_id,
-            method="single_agent",
-            status="completed",
-            duration_ms=dur,
-            model_calls=1,
-            search_calls=1,
-            sources_by_id=sources_by_id,
-            claims=claims,
+            case_id=case.case_id, method="single_agent", status="completed",
+            duration_ms=int((time.monotonic() - t0) * 1000), model_calls=usage.model_calls, search_calls=1,
+            sources_by_id=sources_by_id, claims=claims, total_tokens=usage.total_tokens, gold_claims=gold,
         )
-    except Exception:
-        dur = int((time.monotonic() - t0) * 1000)
+    except Exception as exc:
         return EvalRunRecord(
-            case_id=case.case_id,
-            method="single_agent",
-            status="failed",
-            duration_ms=dur,
-            model_calls=1,
-            search_calls=1,
-            sources_by_id=sources_by_id,
+            case_id=case.case_id, method="single_agent", status="failed",
+            duration_ms=int((time.monotonic() - t0) * 1000), model_calls=1, search_calls=1,
+            sources_by_id=sources_by_id, gold_claims=gold, error=type(exc).__name__,
         )

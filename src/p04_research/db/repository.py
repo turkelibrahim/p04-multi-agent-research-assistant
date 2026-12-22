@@ -12,6 +12,7 @@ from pathlib import Path
 from p04_research.config import redact_secrets
 from p04_research.db.schema import get_connection, init_db
 from p04_research.models import (
+    AcademicMetadata,
     ClaimProvenanceView,
     ClaimRecord,
     EvidenceChunk,
@@ -19,6 +20,7 @@ from p04_research.models import (
     EvidenceRole,
     FinalReport,
     ResearchDepth,
+    ResearchMode,
     RunBundle,
     RunEvent,
     RunLanguage,
@@ -26,6 +28,7 @@ from p04_research.models import (
     RunMode,
     RunStatus,
     SearchRoundRecord,
+    SourceCategory,
     SourceRecord,
     SourceType,
     SubQuestion,
@@ -88,8 +91,9 @@ class ResearchRepository:
                             key_concepts_json, model_calls, search_calls,
                             prompt_tokens, completion_tokens, total_tokens,
                             token_measurement_type, estimated_cost_usd, research_quality,
-                            error_type, error_message, llm_engine, fallback_reason, parent_run_id, quality_score
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            error_type, error_message, llm_engine, fallback_reason, parent_run_id, quality_score,
+                            research_mode, plan_origin, llm_provider
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             m.run_id,
@@ -122,6 +126,9 @@ class ResearchRepository:
                             self._scrub(m.fallback_reason),
                             m.parent_run_id,
                             bundle.report.quality_score if bundle.report else None,
+                            m.research_mode.value,
+                            m.plan_origin,
+                            m.llm_provider,
                         ),
                     )
 
@@ -131,8 +138,8 @@ class ResearchRepository:
                             INSERT INTO sub_questions (
                                 run_id, sq_id, order_index, text, scope_note,
                                 search_intent, required_evidence, status,
-                                findings_json, remaining_gaps_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                findings_json, remaining_gaps_json, assigned_agents_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 m.run_id,
@@ -145,6 +152,7 @@ class ResearchRepository:
                                 sq.status.value,
                                 json.dumps(sq.findings, ensure_ascii=False),
                                 json.dumps(sq.remaining_gaps, ensure_ascii=False),
+                                json.dumps(sq.assigned_agents, ensure_ascii=False),
                             ),
                         )
 
@@ -181,8 +189,9 @@ class ResearchRepository:
                                 author, published_date, retrieved_at, language, provider, is_mock,
                                 evidence_level, source_type, retrieval_method, retrieved_content,
                                 relevance_score, relevance_assessment, credibility_score, is_accessible,
-                                content_fingerprint, duplicate_of_source_id, exclusion_reason
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                content_fingerprint, duplicate_of_source_id, exclusion_reason,
+                                source_category, academic_json, injection_flags_json, found_by_agent
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 m.run_id,
@@ -208,6 +217,10 @@ class ResearchRepository:
                                 src.content_fingerprint,
                                 src.duplicate_of_source_id,
                                 self._scrub(src.exclusion_reason),
+                                src.source_category.value,
+                                self._scrub(src.academic.model_dump_json()) if src.academic else None,
+                                json.dumps(src.injection_flags, ensure_ascii=False),
+                                src.found_by_agent,
                             ),
                         )
 
@@ -448,6 +461,9 @@ class ResearchRepository:
                 parent_run_id=run_row["parent_run_id"],
                 error_type=run_row["error_type"],
                 error_message=run_row["error_message"],
+                research_mode=ResearchMode(run_row["research_mode"] or "web"),
+                plan_origin=run_row["plan_origin"] or "auto",
+                llm_provider=run_row["llm_provider"],
             )
 
             sq_rows = conn.execute(
@@ -465,6 +481,7 @@ class ResearchRepository:
                     status=SubQuestionStatus(r["status"]),
                     findings=json.loads(r["findings_json"]) if "findings_json" in r.keys() else [],
                     remaining_gaps=json.loads(r["remaining_gaps_json"]) if "remaining_gaps_json" in r.keys() else [],
+                    assigned_agents=json.loads(r["assigned_agents_json"] or "[]"),
                 )
                 for r in sq_rows
             ]
@@ -515,6 +532,10 @@ class ResearchRepository:
                     is_accessible=bool(r["is_accessible"]) if "is_accessible" in r.keys() else True,
                     content_fingerprint=r["content_fingerprint"],
                     duplicate_of_source_id=r["duplicate_of_source_id"],
+                    source_category=SourceCategory(r["source_category"] or "web"),
+                    academic=AcademicMetadata.model_validate_json(r["academic_json"]) if r["academic_json"] else None,
+                    injection_flags=json.loads(r["injection_flags_json"] or "[]"),
+                    found_by_agent=r["found_by_agent"] or "",
                 )
                 for r in src_rows
             ]
@@ -723,3 +744,92 @@ class ResearchRepository:
             except Exception:
                 conn.rollback()
                 raise
+
+    # --- v7: takip sohbeti, makale karşılaştırma, değerlendirme ve insan etiketleri ---------------
+
+    def add_chat_message(self, run_id: str, role: str, content: str, citations: list | None = None,
+                         meta: dict | None = None) -> int:
+        self.ensure_initialized()
+        with closing(get_connection(self.db_path)) as conn, conn:
+            cur = conn.execute(
+                "INSERT INTO chat_messages (run_id, role, content, citations_json, meta_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, role, self._scrub(content) or "", json.dumps(citations or [], ensure_ascii=False),
+                 json.dumps(meta or {}, ensure_ascii=False), datetime.now(UTC).isoformat(timespec="seconds")),
+            )
+            return int(cur.lastrowid)
+
+    def chat_history(self, run_id: str, limit: int = 200) -> list[dict]:
+        self.ensure_initialized()
+        with closing(get_connection(self.db_path)) as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE run_id = ? ORDER BY id ASC LIMIT ?", (run_id, limit)
+            ).fetchall()
+        return [
+            {"id": r["id"], "role": r["role"], "content": r["content"],
+             "citations": json.loads(r["citations_json"] or "[]"), "meta": json.loads(r["meta_json"] or "{}"),
+             "created_at": r["created_at"]}
+            for r in rows
+        ]
+
+    def clear_chat(self, run_id: str) -> int:
+        with closing(get_connection(self.db_path)) as conn, conn:
+            return conn.execute("DELETE FROM chat_messages WHERE run_id = ?", (run_id,)).rowcount
+
+    def save_comparison(self, run_id: str, comparison: dict) -> None:
+        with closing(get_connection(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO paper_comparisons (run_id, comparison_json, engine, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET comparison_json=excluded.comparison_json, engine=excluded.engine, "
+                "created_at=excluded.created_at",
+                (run_id, json.dumps(comparison, ensure_ascii=False), comparison.get("engine", ""),
+                 comparison.get("created_at") or datetime.now(UTC).isoformat(timespec="seconds")),
+            )
+
+    def load_comparison(self, run_id: str) -> dict | None:
+        self.ensure_initialized()
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute("SELECT comparison_json FROM paper_comparisons WHERE run_id = ?", (run_id,)).fetchone()
+        return json.loads(row["comparison_json"]) if row else None
+
+    def save_eval_result(self, eval_id: str, mode: str, provider: str, model_name: str, is_simulated: bool,
+                         summary: dict, records: list) -> None:
+        with closing(get_connection(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO eval_results (eval_id, created_at, mode, provider, model_name, is_simulated, "
+                "summary_json, records_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (eval_id, datetime.now(UTC).isoformat(timespec="seconds"), mode, provider, model_name,
+                 1 if is_simulated else 0, json.dumps(summary, ensure_ascii=False),
+                 json.dumps(records, ensure_ascii=False)),
+            )
+
+    def list_eval_results(self, limit: int = 50) -> list[dict]:
+        self.ensure_initialized()
+        with closing(get_connection(self.db_path)) as conn:
+            rows = conn.execute("SELECT * FROM eval_results ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [
+            {"eval_id": r["eval_id"], "created_at": r["created_at"], "mode": r["mode"], "provider": r["provider"],
+             "model_name": r["model_name"], "is_simulated": bool(r["is_simulated"]),
+             "summary": json.loads(r["summary_json"]), "records": json.loads(r["records_json"] or "[]")}
+            for r in rows
+        ]
+
+    def set_human_label(self, run_id: str, claim_id: str, label: str, note: str = "") -> None:
+        with closing(get_connection(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO human_labels (run_id, claim_id, label, note, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id, claim_id) DO UPDATE SET label=excluded.label, note=excluded.note, "
+                "created_at=excluded.created_at",
+                (run_id, claim_id, label, self._scrub(note) or "", datetime.now(UTC).isoformat(timespec="seconds")),
+            )
+
+    def human_labels(self, run_id: str | None = None) -> list[dict]:
+        self.ensure_initialized()
+        sql = ("SELECT h.*, r.llm_engine, r.mode FROM human_labels h JOIN research_runs r ON r.run_id = h.run_id")
+        params: tuple = ()
+        if run_id:
+            sql += " WHERE h.run_id = ?"
+            params = (run_id,)
+        with closing(get_connection(self.db_path)) as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]

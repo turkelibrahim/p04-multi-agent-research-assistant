@@ -140,6 +140,8 @@ EVIDENCE_LEVEL_LABELS: dict[str, dict[EvidenceLevel, str]] = {
 SOURCE_TYPE_LABELS: dict[str, dict[SourceType, str]] = {
     "tr": {
         SourceType.ACADEMIC_PEER_REVIEWED: "Akademik ve hakemli yayın",
+        SourceType.ACADEMIC_PREPRINT: "Akademik ön baskı (hakem süreci doğrulanmadı)",
+        SourceType.UPLOADED_DOCUMENT: "Kullanıcının yüklediği belge",
         SourceType.OFFICIAL_INSTITUTION: "Resmî kurum yayını",
         SourceType.RESEARCH_ORG_REPORT: "Araştırma kuruluşu özgün raporu",
         SourceType.CORPORATE_PRIMARY_DATA: "Kurumsal birincil veri",
@@ -150,6 +152,8 @@ SOURCE_TYPE_LABELS: dict[str, dict[SourceType, str]] = {
     },
     "en": {
         SourceType.ACADEMIC_PEER_REVIEWED: "Academic / peer-reviewed publication",
+        SourceType.ACADEMIC_PREPRINT: "Academic preprint (peer review not verified)",
+        SourceType.UPLOADED_DOCUMENT: "User-uploaded document",
         SourceType.OFFICIAL_INSTITUTION: "Official institution publication",
         SourceType.RESEARCH_ORG_REPORT: "Research organization report",
         SourceType.CORPORATE_PRIMARY_DATA: "Corporate primary data",

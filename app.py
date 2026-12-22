@@ -26,7 +26,7 @@ _SRC_DIR = _ROOT_DIR / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile  # noqa: E402
 from fastapi.responses import FileResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError, model_validator  # noqa: E402
@@ -58,6 +58,7 @@ from p04_research.workflow.i18n import (  # noqa: E402
     t,
     verdict_label,
 )
+from p04_research.workflow.plan_preview import ApprovedPlan, preview_plan  # noqa: E402
 
 _WEB_DIR = _ROOT_DIR / "web"
 _CITE_TAG_RE = re.compile(r"\[(S\d+)\]")
@@ -117,12 +118,53 @@ class ResearchRequest(BaseModel):
     parent_run_id: str | None = None
     require_model: bool = False
     options: ResearchOptions = ResearchOptions()
+    approved_plan: ApprovedPlan | None = None
 
     @model_validator(mode="after")
     def validate_preset(self) -> Self:
         if self.preset_key is not None and (self.mode != "demo" or self.preset_key not in DEMO_PRESET_KEYS):
             raise ValueError("Geçersiz demo örneği.")
         return self
+
+
+class PlanPreviewRequest(BaseModel):
+    question: str
+    mode: Literal["demo", "live"] = "demo"
+    depth: Literal["fast", "standard"] = "standard"
+    language: Literal["tr", "en"] = "tr"
+    llm_provider: Literal["evren", "local_llm"] | None = None
+    preset_key: str | None = None
+    options: ResearchOptions = ResearchOptions()
+
+class DocumentQuestion(BaseModel):
+    question: str = Field(min_length=3, max_length=1000)
+    document_ids: list[str] = Field(min_length=1, max_length=20)
+    language: Literal["tr", "en"] = "tr"
+    llm_provider: Literal["evren", "local_llm"] | None = None
+
+class ComparisonRequest(BaseModel):
+    llm_provider: Literal["evren", "local_llm"] | None = None
+    use_llm: bool = True
+    source_ids: list[str] = Field(default_factory=list, max_length=30)
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=2, max_length=1500)
+    llm_provider: Literal["evren", "local_llm"] | None = None
+    allow_research: bool = True
+
+class HumanLabel(BaseModel):
+    claim_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,40}$")
+    label: Literal["correct", "incorrect", "unsure"]
+    note: str = Field(default="", max_length=500)
+
+class EvalRequest(BaseModel):
+    mode: Literal["offline", "live"] = "offline"
+    llm_provider: Literal["evren", "local_llm"] | None = None
+    case_ids: list[str] = Field(default_factory=list, max_length=25)
+    # K11: eski 10 soruluk set; K12: 23 vakalık dengeli referans set (yalnızca canlı)
+    dataset: Literal["k11", "k12"] = "k11"
+    # Yalnızca bu değerlendirme için yerel model; varsayılan model (LOCAL_LLM_MODEL) değiştirilmez
+    local_model: str | None = Field(default=None, max_length=80, pattern=r"^[\w.:/@-]+$")
 
 
 def _clean_preset_label(raw: str) -> str:
@@ -232,6 +274,11 @@ def _serialize_bundle(
                 "is_accessible": s.is_accessible,
                 "duplicate_of_source_id": s.duplicate_of_source_id,
                 "excerpts": chunks_by_src.get(s.source_id, []),
+                "source_category": s.source_category.value,
+                "academic": s.academic.model_dump(mode="json") if s.academic else None,
+                "injection_flags": s.injection_flags,
+                "found_by_agent": s.found_by_agent,
+                "doi_url": f"https://doi.org/{s.academic.doi}" if s.academic and s.academic.doi else None,
             }
         )
 
@@ -353,6 +400,10 @@ def _serialize_bundle(
             "sub_questions": sub_questions_out,
             "bibliography": bib_out,
             "error_notice": rep.error_notice,
+            **rep.model_dump(mode="json", include={
+                "claim_statuses", "support_groups", "conflict_analysis", "research_gaps", "future_questions",
+                "gap_evidence_note", "agent_summary",
+            }),
         }
 
     # İddia denetim zinciri
@@ -456,6 +507,11 @@ def _serialize_bundle(
             "llm_engine": m.llm_engine,
             "fallback_reason": m.fallback_reason,
             "used_local_fallback": m.llm_engine == "local_fallback",
+            "research_mode": m.research_mode.value,
+            "plan_origin": m.plan_origin,
+            "llm_provider": m.llm_provider,
+            "result_kind": "demo" if m.mode.value == "demo" else (
+                "local_fallback" if m.llm_engine == "local_fallback" else "real"),
         },
         "report": report_out,
         "sources": sources_out,
@@ -604,6 +660,9 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "local_llm_base_url": config.local_llm_base_url,
             "local_llm_model": config.local_llm_model,
             "llm_provider": "EVREN" if config.llm_provider == "evren" else "Local LLM",
+            "academic_sources": list(config.academic_sources),
+            "has_semantic_scholar_key": bool(config.semantic_scholar_api_key),
+            "embedding_model": config.embedding_model,
             "presets": [
                 {
                     "key": p.key,
@@ -623,6 +682,12 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "evren_key_mask": "••••••••" if config.has_llm_key() else None,
             "evren_base_url": config.evren_base_url,
             "tavily_key_mask": "••••••••" if config.has_tavily_key() else None,
+            "semantic_scholar_key_mask": "••••••••" if config.semantic_scholar_api_key else None,
+            "academic_sources": list(config.academic_sources),
+            "embedding_model": config.embedding_model,
+            "max_upload_mb": config.max_upload_mb,
+            "concurrency": {"search": config.search_concurrency, "evren": config.evren_concurrency,
+                            "local_llm": config.local_llm_concurrency},
             "database_bytes": repo.db_path.stat().st_size,
             "llm_health": cached_health("llm"),
             "local_llm_health": cached_health("local_llm"),
@@ -645,7 +710,8 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             if not isinstance(data, dict):
                 raise ValueError()
             keys = {}
-            for field, env in (("evren_api_key", "EVREN_API_KEY"), ("tavily_api_key", "TAVILY_API_KEY")):
+            for field, env in (("evren_api_key", "EVREN_API_KEY"), ("tavily_api_key", "TAVILY_API_KEY"),
+                               ("semantic_scholar_api_key", "SEMANTIC_SCHOLAR_API_KEY")):
                 value = data.pop(field, None)
                 if value in (None, ""):
                     continue
@@ -658,7 +724,9 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
                     write_keys(root / ".env", keys)
                     base_config = replace(base_config,
                         evren_api_key=keys.get("EVREN_API_KEY", base_config.evren_api_key),
-                        tavily_api_key=keys.get("TAVILY_API_KEY", base_config.tavily_api_key))
+                        tavily_api_key=keys.get("TAVILY_API_KEY", base_config.tavily_api_key),
+                        semantic_scholar_api_key=keys.get("SEMANTIC_SCHOLAR_API_KEY",
+                                                          base_config.semantic_scholar_api_key))
                 repo.save_settings(updated.model_dump())
                 settings = updated
                 config = settings.apply(base_config)
@@ -853,6 +921,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             idempotency_key=req.idempotency_key or f"web_{uuid.uuid4().hex}",
             preset_key=req.preset_key,
             parent_run_id=req.parent_run_id,
+            approved_plan=req.approved_plan.to_planner_dict(cleaned_q) if req.approved_plan else None,
         )
         return _serialize_bundle(bundle, persisted=persisted_ok, persist_error=persist_err)
 
@@ -925,6 +994,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
                     config=run_config, repository=repo,
                     idempotency_key=idem, preset_key=req.preset_key, on_event=_on_event, run_id=run_id,
                     parent_run_id=req.parent_run_id,
+                    approved_plan=req.approved_plan.to_planner_dict(cleaned_q) if req.approved_plan else None,
                 )
                 job["status"] = "completed"
                 if not persisted_ok:
@@ -998,10 +1068,312 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="arastirma_raporu_{run_id}.pdf"'},
         )
 
+
+    # ======================= v7: Akademik platform uç noktaları =======================
+
+    from fastapi.concurrency import run_in_threadpool
+
+    from p04_research.analysis.followup_chat import chat_turn
+    from p04_research.analysis.paper_comparison import (
+        build_comparison,
+        comparison_to_csv,
+        filter_rows,
+    )
+    from p04_research.eval.service import human_eval_summary, run_and_store
+    from p04_research.export.academic_report import render_academic_markdown, render_docx_bytes
+    from p04_research.providers.academic_search import AcademicSearchProvider, normalize_doi
+    from p04_research.rag.pdf_ingest import PdfValidationError
+    from p04_research.rag.service import ask_documents, ingest_pdf
+    from p04_research.rag.store import DocumentStore
+
+    doc_store = DocumentStore(repo.db_path)
+    eval_jobs: dict[str, dict[str, Any]] = {}
+
+    def _same_origin(request: Request) -> None:
+        origin = request.headers.get("origin")
+        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="Aynı kaynak gerekir. / Same origin required.")
+
+    def _bundle_or_404(run_id: str) -> RunBundle:
+        bundle = repo.load_run_bundle(run_id)
+        if bundle is None:
+            raise HTTPException(status_code=404, detail="Araştırma kaydı bulunamadı. / Research not found.")
+        return bundle
+
+    def _runtime_config(provider: str | None = None, options: ResearchOptions | None = None) -> AppConfig:
+        cfg = replace(config, llm_provider=provider or config.llm_provider)
+        return replace(cfg, research_options=options) if options is not None else cfg
+
+    # --- HITL: plan önizleme ---
+
+    @api.post("/api/research/plan")
+    def research_plan(req: PlanPreviewRequest, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        ok, cleaned_q, err_msg = validate_question(req.question, req.language)
+        if not ok:
+            raise HTTPException(status_code=400, detail=err_msg)
+        if req.preset_key is not None and (req.mode != "demo" or req.preset_key not in DEMO_PRESET_KEYS):
+            raise HTTPException(status_code=400, detail="Geçersiz demo örneği.")
+        result = preview_plan(_runtime_config(req.llm_provider, req.options), cleaned_q, req.language, req.depth,
+                              req.mode, req.preset_key)
+        if "error" in result:
+            raise HTTPException(status_code=502, detail=result["error"])
+        return result
+
+    # --- Akademik arama (bağımsız) ve DOI doğrulama ---
+    @api.get("/api/academic/search")
+    def academic_search(q: str, limit: int = 8, year_from: int | None = None, year_to: int | None = None) -> dict:
+        query = " ".join(q.split())[:300]
+        if len(query) < 3:
+            raise HTTPException(status_code=400, detail="Sorgu çok kısa. / Query too short.")
+        provider = AcademicSearchProvider(config)
+        try:
+            papers = provider.search_papers(query, max(1, min(limit, 20)), year_from, year_to)
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=redact_secrets(exc.message, config.known_secrets())) from None
+        return {"papers": [p.to_metadata().model_dump() for p in papers], "warnings": provider.last_warnings,
+                "filter_stats": provider.last_filter_stats}
+
+    @api.get("/api/academic/doi/{doi:path}")
+    def check_doi(doi: str) -> dict:
+        norm = normalize_doi(doi)
+        if norm is None:
+            return {"doi": doi, "syntax_valid": False, "resolved": False}
+        try:
+            paper = AcademicSearchProvider(config).resolve_doi(norm)
+        except ProviderError as exc:
+            return {"doi": norm, "syntax_valid": True, "resolved": None,
+                    "error": redact_secrets(exc.message, config.known_secrets())}
+        return {"doi": norm, "syntax_valid": True, "resolved": paper is not None,
+                "metadata": paper.to_metadata().model_dump() if paper else None}
+
+    # --- PDF yükleme ve RAG ---
+    def _ocr_availability() -> dict[str, Any]:
+        from p04_research.rag.ocr import ocr_status
+
+        ok, engine, reason = ocr_status()
+        return {"available": ok, "engine": engine, "reason": reason, "max_pages": config.ocr_max_pages}
+
+    @api.post("/api/documents")
+    async def upload_documents(request: Request, files: list[UploadFile] = File(...),
+                               ocr: str = Form("0")) -> dict[str, Any]:
+        _same_origin(request)
+        use_ocr = str(ocr).strip().lower() in ("1", "true", "on", "yes")
+        if len(files) > 10:
+            raise HTTPException(status_code=400, detail="En fazla 10 dosya. / At most 10 files.")
+        limit = config.max_upload_mb * 1024 * 1024
+        results = []
+        for upload in files:
+            name = Path(upload.filename or "document.pdf").name[:200]
+            data = await upload.read(limit + 1)
+            if len(data) > limit:
+                results.append({"filename": name, "error": "too_large",
+                                "message": f"Dosya {config.max_upload_mb} MB sınırını aşıyor."})
+                continue
+            if not name.lower().endswith(".pdf") and upload.content_type not in ("application/pdf", "application/x-pdf"):
+                results.append({"filename": name, "error": "not_pdf", "message": "Yalnızca PDF dosyaları kabul edilir."})
+                continue
+            try:
+                record, created = await run_in_threadpool(ingest_pdf, config, doc_store, name, data, use_ocr)
+                results.append({**record, "created": created})
+            except PdfValidationError as exc:
+                results.append({"filename": name, "error": exc.code, "message": exc.message})
+        return {"documents": results}
+
+    @api.get("/api/documents")
+    def list_documents() -> dict[str, Any]:
+        return {"documents": doc_store.list_documents(),
+                "embedding_model": config.embedding_model, "max_upload_mb": config.max_upload_mb,
+                "ocr": _ocr_availability()}
+
+    @api.get("/api/documents/{document_id}")
+    def get_document(document_id: str) -> dict[str, Any]:
+        doc = doc_store.get(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
+        return doc
+
+    @api.get("/api/documents/{document_id}/pages/{page}")
+    def document_page(document_id: str, page: int) -> dict[str, Any]:
+        doc = doc_store.get(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
+        chunks = doc_store.chunks([document_id], page=page)
+        ocr_conf = ((doc.get("ocr") or {}).get("pages") or {}).get(str(page))
+        return {"document": doc, "page": page, "readable": bool(chunks),
+                "ocr": ocr_conf is not None, "ocr_confidence": ocr_conf,
+                "chunks": [{"chunk_index": c.chunk_index, "text": c.text, "injection_flags": c.injection_flags}
+                           for c in chunks]}
+
+    @api.delete("/api/documents/{document_id}")
+    def delete_document(document_id: str, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        if not doc_store.delete(document_id):
+            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
+        return {"deleted": True, "document_id": document_id}
+
+
+    @api.post("/api/documents/ask")
+    def ask_docs(body: DocumentQuestion, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        return ask_documents(_runtime_config(body.llm_provider), doc_store, body.question, body.document_ids,
+                             body.language, provider=body.llm_provider or config.llm_provider)
+
+    # --- Makale karşılaştırma ---
+
+    @api.post("/api/runs/{run_id}/comparison")
+    def create_comparison(run_id: str, body: ComparisonRequest, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        bundle = _bundle_or_404(run_id)
+        comparison = build_comparison(_runtime_config(body.llm_provider), bundle,
+                                      provider=body.llm_provider, use_llm=body.use_llm,
+                                      source_ids=body.source_ids or None)
+        repo.save_comparison(run_id, comparison)
+        return comparison
+
+    @api.get("/api/runs/{run_id}/comparison")
+    def get_comparison(run_id: str, q: str = "", year_from: int | None = None, year_to: int | None = None,
+                       category: str | None = None) -> dict[str, Any]:
+        _bundle_or_404(run_id)
+        comparison = repo.load_comparison(run_id)
+        if comparison is None:
+            return {"rows": [], "exists": False}
+        rows = filter_rows(comparison["rows"], q, year_from, year_to, category)
+        return {**comparison, "rows": rows, "exists": True, "total_rows": len(comparison["rows"])}
+
+    @api.get("/api/runs/{run_id}/comparison/export")
+    def export_comparison(run_id: str, format: Literal["csv", "json"] = "csv", q: str = "",
+                          year_from: int | None = None, year_to: int | None = None) -> Response:
+        comparison = repo.load_comparison(run_id)
+        if comparison is None:
+            raise HTTPException(status_code=404, detail="Karşılaştırma yok. / No comparison.")
+        comparison = {**comparison, "rows": filter_rows(comparison["rows"], q, year_from, year_to)}
+        if format == "json":
+            return Response(json.dumps(comparison, ensure_ascii=False, indent=2), media_type="application/json",
+                            headers={"Content-Disposition": f'attachment; filename="comparison_{run_id}.json"'})
+        return Response(("\ufeff" + comparison_to_csv(comparison)).encode("utf-8"), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="comparison_{run_id}.csv"'})
+
+    # --- Takip sohbeti ---
+
+    @api.get("/api/runs/{run_id}/chat")
+    def get_chat(run_id: str) -> dict[str, Any]:
+        _bundle_or_404(run_id)
+        return {"messages": repo.chat_history(run_id)}
+
+    @api.post("/api/runs/{run_id}/chat")
+    def post_chat(run_id: str, body: ChatRequest, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        bundle = _bundle_or_404(run_id)
+        if redact_secrets(body.message, config.known_secrets()) != body.message:
+            raise HTTPException(status_code=400, detail="Mesajdan gizli anahtarı kaldırın. / Remove the secret.")
+        cfg = _runtime_config(body.llm_provider or bundle.metadata.llm_provider)
+        return chat_turn(cfg, repo, bundle, body.message, provider=body.llm_provider, allow_research=body.allow_research)
+
+    @api.delete("/api/runs/{run_id}/chat")
+    def clear_chat(run_id: str, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        _bundle_or_404(run_id)
+        return {"deleted": repo.clear_chat(run_id)}
+
+    # --- İnsan değerlendirmesi (iddia etiketleri) ---
+
+    @api.post("/api/runs/{run_id}/labels")
+    def label_claim(run_id: str, body: HumanLabel, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        bundle = _bundle_or_404(run_id)
+        if body.claim_id not in {c.claim_id for c in bundle.claims}:
+            raise HTTPException(status_code=404, detail="İddia bulunamadı. / Claim not found.")
+        repo.set_human_label(run_id, body.claim_id, body.label, body.note)
+        return {"labels": repo.human_labels(run_id)}
+
+    @api.get("/api/runs/{run_id}/labels")
+    def get_labels(run_id: str) -> dict[str, Any]:
+        return {"labels": repo.human_labels(run_id)}
+
+    # --- Akademik rapor dışa aktarımı ---
+    @api.get("/api/runs/{run_id}/export/docx")
+    def export_docx(run_id: str, style: Literal["apa", "ieee"] = "apa") -> Response:
+        bundle = _bundle_or_404(run_id)
+        data = render_docx_bytes(bundle, style, repo.load_comparison(run_id))
+        return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        headers={"Content-Disposition": f'attachment; filename="academic_report_{run_id}.docx"'})
+
+    @api.get("/api/runs/{run_id}/export/academic-md")
+    def export_academic_md(run_id: str, style: Literal["apa", "ieee"] = "apa") -> Response:
+        bundle = _bundle_or_404(run_id)
+        text = render_academic_markdown(bundle, style, repo.load_comparison(run_id))
+        return Response(text.encode("utf-8"), media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="academic_report_{run_id}.md"'})
+
+    # --- Değerlendirme (tek ajan vs çok ajan) ---
+
+    @api.get("/api/evaluations")
+    def list_evaluations() -> dict[str, Any]:
+        return {"results": repo.list_eval_results(), "human": human_eval_summary(repo),
+                "default_local_model": config.local_llm_model or None,
+                "jobs": [{"job_id": k, **{x: v.get(x) for x in ("status", "progress", "mode", "provider", "error", "eval_id",
+                                                                "dataset", "local_model")}}
+                         for k, v in eval_jobs.items()]}
+
+    @api.post("/api/evaluations")
+    def start_evaluation(body: EvalRequest, request: Request) -> dict[str, Any]:
+        _same_origin(request)
+        if any(j["status"] == "running" for j in eval_jobs.values()):
+            raise HTTPException(status_code=409, detail="Bir değerlendirme zaten çalışıyor. / An evaluation is running.")
+        provider = body.llm_provider or config.llm_provider
+        if body.dataset == "k12" and body.mode != "live":
+            raise HTTPException(status_code=400, detail="K12 referans seti yalnızca canlı modda çalışır. / K12 requires live mode.")
+        local_model = body.local_model if body.mode == "live" and provider == "local_llm" else None
+        if body.mode == "live":
+            from p04_research.providers.llm_factory import provider_available
+
+            ok, reason = provider_available(config, provider)
+            if not ok:
+                raise HTTPException(status_code=400, detail=f"Sağlayıcı hazır değil: {reason}")
+            if local_model:
+                try:
+                    installed = LocalLLMProvider(config).list_models()
+                except ProviderError as exc:
+                    raise HTTPException(status_code=400, detail=redact_secrets(exc.message, config.known_secrets())) from exc
+                if local_model not in installed:
+                    raise HTTPException(status_code=400, detail=f"Yerel model kurulu değil: {local_model}")
+        job_id = "job_" + uuid.uuid4().hex[:8]
+        job = {"status": "running", "progress": "0/?", "mode": body.mode, "provider": provider, "error": None,
+               "eval_id": None, "dataset": body.dataset, "local_model": local_model}
+        eval_jobs[job_id] = job
+
+        def _progress(i: int, total: int, case_id: str) -> None:
+            job["progress"] = f"{i}/{total} ({case_id})"
+
+        def _work() -> None:
+            try:
+                result = run_and_store(config, repo, body.mode, provider, body.case_ids or None, _progress,
+                                       dataset=body.dataset, local_model=local_model)
+                job.update(status="completed", eval_id=result["eval_id"], progress="done")
+            except Exception as exc:
+                job.update(status="failed", error=redact_secrets(str(exc), config.known_secrets()))
+
+        if body.mode == "offline":
+            _work()
+        else:
+            threading.Thread(target=_work, daemon=True).start()
+        return {"job_id": job_id, **job}
+
     return api
 
 
-app = create_app()
+def __getattr__(name: str) -> Any:
+    """`uvicorn app:app` için uygulama ilk erişimde oluşturulur.
+
+    Modül içe aktarıldığında (ör. testler `from app import create_app` yaptığında) proje veritabanı açılmaz
+    veya taşınmaz; böylece testler gerçek SQLite verisine dokunmaz.
+    """
+    if name == "app":
+        application = create_app()
+        globals()["app"] = application
+        return application
+    raise AttributeError(name)
 
 
 def main() -> None:
@@ -1011,7 +1383,7 @@ def main() -> None:
     port = int(os.environ.get("P04_PORT", "8000"))
     if os.environ.get("P04_NO_BROWSER") != "1":
         threading.Timer(1.0, lambda: webbrowser.open(f"http://{host}:{port}")).start()
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":
