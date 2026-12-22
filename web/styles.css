@@ -268,3 +268,7 @@ input { accent-color:var(--action); }
 @container (max-width:21rem) {
   #advanced .grid label:nth-child(n) { grid-column:1/-1; }
 }
+
+#background-run { margin:0 0 1rem; padding:.8rem; background:var(--pale); border-radius:.7rem; font-size:.9rem; }
+#background-run small { display:block; margin:.25rem 0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+#background-run a { font-weight:600; }

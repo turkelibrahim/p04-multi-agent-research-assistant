@@ -37,6 +37,7 @@ function renderSidebar() {
       </svg>
     </button></div>
     ${typeof mainNav === "function" ? mainNav() : ""}
+    <div id="background-run" role="status" hidden></div>
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer" hidden>
       <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
@@ -46,7 +47,24 @@ function renderSidebar() {
   renderConnections();
 }
 
+function renderBackgroundRun() {
+  const panel = document.querySelector("#background-run");
+  if (!panel) return;
+  const job = state.activeJob;
+  panel.hidden = !job || (job.run_id && route() === "/run/" + job.run_id);
+  if (panel.hidden) return;
+  const title = job.status === "completed" ? tr("Rapor hazır", "Report ready")
+    : job.status === "failed" ? tr("Araştırma tamamlanamadı", "Research failed")
+    : job.status === "unknown" ? tr("Durum alınamadı", "Status unavailable")
+    : job.status === "cancelled" ? tr("Araştırma durduruldu", "Research stopped")
+    : job.run_id ? tr("Araştırma sürüyor", "Research in progress") : tr("Araştırma başlatılıyor…", "Starting research…");
+  const link = job.run_id ? `<a href="${runLink(job.run_id)}">${job.status === "completed"
+    ? tr("Raporu aç", "Open report") : tr("Araştırmaya dön", "Return to research")} →</a>` : "";
+  panel.innerHTML = `<strong>${title}</strong><small>${h(job.question)}</small>${link}`;
+}
+
 function renderHistory() {
+  renderBackgroundRun();
   const list = document.querySelector("#history-list");
   if (!list) return;
   let day = "";
@@ -195,9 +213,16 @@ async function navigate() {
     const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process|papers|verification|gaps|chat))?$/);
     if (!match) return showError(new Error(tr("Sayfa bulunamadı.", "Page not found.")));
     const id = decodeURIComponent(match[1]);
+    if (state.streaming === id && state.activeJob?.status === "running") {
+      showProgress(state.activeJob);
+      main.focus({preventScroll:true});
+      return;
+    }
+    if (state.activeJob?.run_id === id) state.activeJob = null;
     try {
-      state.run = await api("/api/runs/" + encodeURIComponent(id));
+      const result = await api("/api/runs/" + encodeURIComponent(id));
       if (revision !== state.revision) return;
+      state.run = result;
       if (state.run.job) {
         state.pollDeadline = Date.now() + 360000;
         showProgress(state.run.job);
@@ -544,11 +569,47 @@ function pollRun(id, revision) {
   }, 1200);
 }
 
+// The job belongs to the server. Recover its status even when another view is open.
+async function recoverStream(job) {
+  let lastContact = Date.now();
+  while (Date.now() - lastContact < 360000) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    let result;
+    try {
+      result = await api("/api/runs/" + encodeURIComponent(job.run_id));
+    } catch {
+      job.reconnecting = true;
+      if (route() === "/run/" + job.run_id) showProgress(job);
+      continue;
+    }
+    lastContact = Date.now();
+    if (!result.job) {
+      job.status = "completed";
+      if (route() === "/run/" + job.run_id) showRun(result);
+      void refreshRuns();
+      return;
+    }
+    Object.assign(job, result.job, {reconnecting:false});
+    if (route() === "/run/" + job.run_id) showProgress(job);
+    if (!["running", "stopping"].includes(job.status)) return;
+  }
+  job.status = "unknown";
+  if (route() === "/run/" + job.run_id) showError(new Error(tr("Durum alınamadı.", "Status unavailable.")));
+}
+
 async function startResearch(draft) {
-  if (state.launching) return;
+  if (state.launching) {
+    if (state.streaming) location.hash = runLink(state.streaming);
+    return;
+  }
+  const launchRevision = state.revision;
+  const launchRoute = route();
+  const stillLaunchingHere = () => state.revision === launchRevision && route() === launchRoute;
   state.launching = true;
   state.started = Date.now();
-  const job = {question: draft.question, status:"running", events:[]};
+  const job = {question: draft.question, status:"running", events:[], started:state.started};
+  state.activeJob = job;
+  renderBackgroundRun();
   let done = false;
   showProgress(job);
   main.focus({preventScroll:true});
@@ -574,13 +635,16 @@ async function startResearch(draft) {
         if (event.type === "started") {
           job.run_id = event.run_id;
           state.streaming = event.run_id;
-          history.pushState(null, "", runLink(event.run_id));
-          state.route = route();
+          if (stillLaunchingHere()) {
+            history.pushState(null, "", runLink(event.run_id));
+            state.route = route();
+          }
+          renderBackgroundRun();
         } else if (event.type === "event") {
           job.events.push(event);
         } else if (event.type === "complete") {
           done = true;
-          state.run = event.data;
+          job.status = "completed";
           if (route() === "/run/" + job.run_id) showRun(event.data, "report");
           void refreshRuns();
         } else if (event.type === "cancelled" || event.type === "error") {
@@ -590,16 +654,20 @@ async function startResearch(draft) {
           if (route() === "/run/" + job.run_id) showProgress(job);
         }
       }
-      if (!done && (!job.run_id || route() === "/run/" + job.run_id)) showProgress(job);
+      if (!done && (job.run_id ? route() === "/run/" + job.run_id : stillLaunchingHere())) showProgress(job);
     }
     if (!done) throw new Error(tr("Akış tamamlanmadan kapandı.", "The stream ended early."));
     await reader.cancel().catch(() => {});
   } catch (error) {
-    if (job.run_id && route() === "/run/" + job.run_id) {
-      showProgress({...job, reconnecting:true});
-      state.pollDeadline = Date.now() + 360000;
-      pollRun(job.run_id, state.revision);
-    } else if (!job.run_id) {
+    if (job.run_id) {
+      await recoverStream(job);
+    } else {
+      job.status = "failed";
+      if (!stillLaunchingHere()) {
+        announce(error.message);
+        return;
+      }
+      state.activeJob = null;
       renderHome();
       const alert = document.querySelector("#form-error");
       alert.hidden = false;
@@ -607,6 +675,8 @@ async function startResearch(draft) {
       document.querySelector("#question")?.focus();
     }
   } finally {
+    if (job.run_id && route() === "/run/" + job.run_id) state.activeJob = null;
+    renderBackgroundRun();
     state.streaming = null;
     state.launching = false;
   }
@@ -1114,6 +1184,7 @@ document.addEventListener("click", async event => {
   if (!confirmed) return;
   try {
     await api(all ? "/api/runs" : "/api/runs/"+encodeURIComponent(single.dataset.deleteRun), {method:"DELETE"});
+    if (state.activeJob?.status === "completed" && (all || single.dataset.deleteRun === state.activeJob.run_id)) state.activeJob = null;
     await refreshRuns();
     announce(tr("Silindi.","Deleted."));
     if (single) location.hash = "#/";
