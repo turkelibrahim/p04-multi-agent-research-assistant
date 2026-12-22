@@ -32,7 +32,7 @@ function renderSidebar() {
   sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
     ${typeof mainNav === "function" ? mainNav() : ""}
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
-    <div class="history" id="history-list"></div><div class="sidebar-footer">
+    <div class="history" id="history-list"></div><div class="sidebar-footer" hidden>
       <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
     </div>`;
   renderHistory();
@@ -95,8 +95,7 @@ function renderHome() {
   const presets = state.config?.presets || [];
   const onboarding = state.config && (!state.config.has_llm_key || !state.config.has_tavily_key)
     ? card(tr("İlk araştırmanı başlat","Start your first research"),`<img class="onboarding-logo" src="/static/logo.svg" alt="" width="48" height="48"><ol><li>${tr("Hazır bir soruyu seçerek Demo modunu dene.","Try Demo with a sample question.")}</li>
-      <li><a href="#/settings">${tr("Canlı araştırma bağlantılarını ayarla","Set up live research connections")}</a>
-      ${tr(" ve bağlantıları test et."," and test the connections.")}</li></ol>`) : "";
+      <li>${tr("Canlı araştırma için API anahtarlarını .env dosyasında yapılandır.","Configure live research API keys in the .env file.")}</li></ol>`) : "";
   main.innerHTML = `<h1>${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
     <form class="card" id="research" novalidate>
       <label for="question">${tr("Araştırma sorusu", "Research question")}</label>
@@ -118,39 +117,23 @@ function renderHome() {
           ${select("source_priority", tr("Kaynak önceliği", "Source priority"), [["balanced",tr("Dengeli","Balanced")],["official",tr("Resmî","Official")],["academic",tr("Akademik","Academic")]], options.source_priority || "balanced")}
           <label>${tr("Başlangıç tarihi","Start date")}<input type="date" name="start_date" value="${h(options.start_date)}"></label>
           <label>${tr("Bitiş tarihi","End date")}<input type="date" name="end_date" value="${h(options.end_date)}"></label>
-          <label>${tr("Hariç tutulacak alan adları","Excluded domains")}<input name="excluded_domains" value="${h(options.excluded_domains?.join(", "))}" placeholder="example.org"></label>
           <label>${tr("Yayın yılı (başlangıç)","Publication year (from)")}<input type="number" name="year_from" min="1800" max="2100" value="${h(options.year_from)}"></label>
           <label>${tr("Yayın yılı (bitiş)","Publication year (to)")}<input type="number" name="year_to" min="1800" max="2100" value="${h(options.year_to)}"></label>
-          <label>${tr("Dahil edilecek DOI'ler","DOIs to include")}<input name="included_dois" value="${h(options.included_dois?.join(", "))}" placeholder="10.1000/xyz123"></label>
-          <label>${tr("Hariç tutulacak URL'ler","URLs to exclude")}<input name="excluded_urls" value="${h(options.excluded_urls?.join(" "))}" placeholder="https://…"></label>
         </div>
-        <fieldset class="agent-pick"><legend>${tr("Ajanlar (boş bırakılırsa planlayıcı seçer)","Agents (planner chooses if left empty)")}</legend>
-          ${[["web","Web"],["academic",tr("Akademik","Academic")],["technical",tr("Teknik","Technical")],["evidence",tr("Kanıt","Evidence")]].map(([k,l]) =>
-            `<label class="check"><input type="checkbox" name="agents" value="${k}" ${(options.agents || []).includes(k) ? "checked" : ""}>${l}</label>`).join("")}
-        </fieldset>
         <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
       </details>
       <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
     </form>
     <section class="card"><h2>${tr("Örnek sorular", "Sample questions")}</h2><div class="grid">
       ${presets.map(p => `<button type="button" class="sample" data-preset="${h(p.key)}">${h(tr(p.label,p.label_en))}</button>`).join("")}
-    </div></section>
-    <section class="card"><h2>${tr("Son araştırmalar", "Recent research")}</h2><div id="recent-runs"></div></section>`;
+    </div></section>`;
   updateQuestion();
-  renderRecent();
   void estimate();
 }
 
 function updateQuestion() {
   document.querySelector("#question-count").textContent = Array.from(state.draft.question).length + "/2000";
   document.querySelector("#question-type").textContent = questionType(state.draft.question);
-}
-
-function renderRecent() {
-  const el = document.querySelector("#recent-runs");
-  if (el) el.innerHTML = state.runs.slice(0, 5).map(item =>
-    `<p><a href="${runLink(item.run_id)}">${h(item.display_title)}</a> · ${modeName(item.mode)}</p>`,
-  ).join("") || `<p class="muted">${tr("Henüz kayıt yok.", "No records yet.")}</p>`;
 }
 
 async function estimate() {
@@ -170,7 +153,6 @@ async function refreshRuns() {
   try {
     state.runs = (await api("/api/runs")).runs;
     renderHistory();
-    renderRecent();
   } catch (error) { announce(error.message); }
 }
 
@@ -904,6 +886,7 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
   const number = (key,t,e,min,max,step=1) => `<label>${tr(t,e)}
     <input type="number" name="${key}" value="${h(settings[key])}" min="${min}" max="${max}" step="${step}" required></label>`;
   main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><form id="settings-form">
+    <fieldset hidden disabled>
     ${card(tr("Bağlantılar","Connections"),`<div class="grid">${health("llm","EVREN",settings.evren_key_mask)}
     ${health("search","Tavily",settings.tavily_key_mask)}</div>
     <div class="row">${select("llm_provider",tr("Varsayılan LLM sağlayıcısı","Default LLM provider"),[["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]],settings.llm_provider || "evren")}
@@ -940,6 +923,7 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     <label>${tr("Öncelikli alanlar","Preferred domains")}<input name="preferred_domains" value="${h(settings.preferred_domains.join(", "))}"></label>
     <label>${tr("Engellenen alanlar","Blocked domains")}<input name="excluded_domains" value="${h(settings.excluded_domains.join(", "))}"></label>
     </div><small>${tr("Alan adlarını virgülle ayır.","Separate domain names with commas.")}</small>`)}
+    </fieldset>
     ${card(tr("Varsayılanlar","Defaults"),`<div class="row">
     ${select("default_mode",tr("Mod","Mode"),[["auto",tr("Otomatik","Automatic")],["demo","Demo"],["live",tr("Canlı","Live")]],settings.default_mode)}
     ${select("default_depth",tr("Derinlik","Depth"),[["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]],settings.default_depth)}
@@ -1002,8 +986,6 @@ document.addEventListener("submit", async event => {
   event.preventDefault();
   const form = event.target;
   const data = Object.fromEntries(new FormData(form).entries());
-  for (const input of form.querySelectorAll('[type="number"]')) data[input.name] = Number(data[input.name]);
-  for (const key of ["preferred_domains","excluded_domains"]) data[key] = data[key].split(/[\s,]+/).filter(Boolean);
   const button = form.querySelector('[type="submit"]');
   button.disabled = true;
   try {
