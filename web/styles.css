@@ -41,11 +41,16 @@ p { margin: .4rem 0 1rem; }
 .muted, small { color: var(--muted); }
 input, textarea, select { display: block; max-width: 100%; border: 1px solid #8998ad; border-radius: .4rem; padding: .5rem; background: white; color: var(--ink); }
 input[type=search], textarea { width: 100%; }
+input:not([type=checkbox]):not([type=radio]):focus, input:not([type=checkbox]):not([type=radio]):focus-visible, textarea:focus, textarea:focus-visible, select:focus, select:focus-visible { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(23, 75, 164, .15); }
 textarea { resize: vertical; min-height: 8rem; }
 label { display: block; }
 details { margin: .8rem 0; }
 summary { cursor: pointer; font-weight: 650; }
-.history { display: grid; gap: .3rem; margin-bottom: .65rem; }
+.history { display: grid; gap: .3rem; align-content: start; margin-bottom: .65rem; max-height: min(26rem, 50vh); overflow-y: auto; overscroll-behavior: contain; padding-right: .3rem; scrollbar-width: thin; scrollbar-color: #b8c2d1 transparent; }
+.history::-webkit-scrollbar { width: 8px; }
+.history::-webkit-scrollbar-track { background: transparent; }
+.history::-webkit-scrollbar-thumb { background: #b8c2d1; border-radius: 8px; }
+.history::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 .history a, .sample { overflow-wrap: anywhere; text-align: left; }
 .history a { display: block; text-decoration: none; padding: .5rem; border-radius: .4rem; }
 .history a:hover, .history a[aria-current=page] { background: var(--pale); }
@@ -56,7 +61,10 @@ summary { cursor: pointer; font-weight: 650; }
 .warn { color: var(--orange); background: #fff0d9; }
 .bad { color: var(--red); background: #fce8eb; }
 .alert { border-left: .25rem solid currentColor; padding: .7rem; margin: .6rem 0; }
-.sidebar-footer { margin: 1rem 0; }
+.sidebar-footer { margin: 1rem 0; padding-top: .8rem; border-top: 1px solid var(--line); }
+.sidebar-footer-title { display: flex; justify-content: space-between; align-items: center; margin: 0 0 .5rem; padding: .3rem .5rem; border-radius: .4rem; color: var(--muted); font-weight: 700; text-decoration: none; }
+.sidebar-footer-title:hover { background: var(--pale); color: var(--blue); }
+.sidebar-footer #connection-summary { gap: .4rem; padding-inline: .5rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: .65rem; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
