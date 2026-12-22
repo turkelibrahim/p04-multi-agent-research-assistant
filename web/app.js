@@ -4,7 +4,7 @@ const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
   config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
-  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
+  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null, connectionsOpen: false,
 };
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -17,6 +17,34 @@ const tag = (label, kind = "") => `<span class="pill ${kind}">${h(label)}</span>
 const announce = (message) => { document.querySelector("#announcement").textContent = message; };
 const modeName = (mode) => mode === "live" ? tr("Canlı", "Live") : "Demo";
 const locale = () => state.draft.language === "en" ? "en-US" : "tr-TR";
+const THEME_ICONS = {
+  sun: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+  moon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg>',
+};
+const currentTheme = () => document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+function applyTheme(theme, persist = false) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", next === "dark" ? "#0b1120" : "#f3f5f8");
+  if (persist) {
+    try { localStorage.setItem("p04_theme", next); } catch {}
+  }
+  const btn = document.querySelector("[data-toggle-theme]");
+  if (btn) {
+    const isDark = next === "dark";
+    const label = isDark ? tr("Açık temaya geç", "Switch to light theme") : tr("Koyu temaya geç", "Switch to dark theme");
+    btn.innerHTML = isDark ? THEME_ICONS.sun : THEME_ICONS.moon;
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+    btn.setAttribute("aria-pressed", String(isDark));
+  }
+}
+try {
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", event => {
+    try { if (localStorage.getItem("p04_theme")) return; } catch {}
+    applyTheme(event.matches ? "dark" : "light");
+  });
+} catch {}
 
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -28,12 +56,19 @@ async function api(path, options) {
 }
 
 function renderSidebar() {
+  const isDark = currentTheme() === "dark";
+  const themeLabel = isDark ? tr("Açık temaya geç", "Switch to light theme") : tr("Koyu temaya geç", "Switch to dark theme");
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
-  sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+  sidebar.innerHTML = `<div class="sidebar-head">
+      <a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+      <button type="button" class="theme-toggle" data-toggle-theme aria-label="${h(themeLabel)}" title="${h(themeLabel)}" aria-pressed="${isDark}">${isDark ? THEME_ICONS.sun : THEME_ICONS.moon}</button>
+    </div>
     ${typeof mainNav === "function" ? mainNav() : ""}
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer">
-      <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
+      <button type="button" class="sidebar-footer-title" data-toggle-connections aria-expanded="${Boolean(state.connectionsOpen)}" aria-controls="connection-summary">
+        <span>${tr("Bağlantılar", "Connections")}</span><span class="sidebar-footer-chevron" aria-hidden="true">›</span>
+      </button><div class="row" id="connection-summary" ${state.connectionsOpen ? "" : "hidden"}></div>
     </div>`;
   renderHistory();
   renderConnections();
@@ -451,6 +486,20 @@ document.addEventListener("change", event => {
 });
 
 document.addEventListener("click", event => {
+  if (event.target.closest("[data-toggle-theme]")) {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    applyTheme(next, true);
+    announce(next === "dark" ? tr("Koyu tema etkin.", "Dark theme enabled.") : tr("Açık tema etkin.", "Light theme enabled."));
+    return;
+  }
+  const toggleConnections = event.target.closest("[data-toggle-connections]");
+  if (toggleConnections) {
+    state.connectionsOpen = !state.connectionsOpen;
+    toggleConnections.setAttribute("aria-expanded", String(state.connectionsOpen));
+    const summary = document.querySelector("#connection-summary");
+    if (summary) summary.hidden = !state.connectionsOpen;
+    return;
+  }
   if (event.target.closest("#skip-link")) {
     event.preventDefault();
     main.focus();
