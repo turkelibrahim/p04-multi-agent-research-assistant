@@ -4,8 +4,9 @@ const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
   config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
-  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null, activeResearch: null,
+  runs: [], filter: "", historyPage: 1, run: null, route: "/", revision: 0, preset: null, parent: null, activeResearch: null,
 };
+const historyPageSize = 5;
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[c]));
@@ -38,7 +39,9 @@ function renderSidebar() {
     ${typeof mainNav === "function" ? mainNav() : ""}
     <div id="background-research" aria-live="polite"></div>
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
-    <div class="history" id="history-list"></div><div class="sidebar-footer">
+    <div class="history" id="history-list"></div>
+    <nav class="history-pagination" id="history-pagination" aria-label="${tr("Geçmiş sayfaları", "History pages")}"></nav>
+    <div class="sidebar-footer">
       <a href="#/settings">${tr("Ayarlar", "Settings")}</a><div class="row" id="connection-summary"></div>
     </div>`;
   renderHistory();
@@ -68,7 +71,10 @@ function renderHistory() {
   const records = state.runs.filter(item => [item.display_title, item.question].some(
     value => String(value || "").toLocaleLowerCase(locale()).includes(filter),
   ));
-  list.innerHTML = records.map(item => {
+  const totalPages = Math.max(1, Math.ceil(records.length / historyPageSize));
+  state.historyPage = Math.min(Math.max(1, state.historyPage), totalPages);
+  const pageRecords = records.slice((state.historyPage - 1) * historyPageSize, state.historyPage * historyPageSize);
+  list.innerHTML = pageRecords.map(item => {
     const date = new Date(item.started_at).toLocaleDateString(locale());
     const heading = date === day ? "" : `<strong class="history-date">${h(date)}</strong>`;
     day = date;
@@ -77,6 +83,16 @@ function renderHistory() {
       ${h(item.display_title)}<small>${modeName(item.mode)} · ${item.supported_claim_count} ${tr("bulgu", "findings")}
       · ${item.quality_score == null ? "—" : h(item.quality_score + "/100")}</small></a>`;
   }).join("") || `<small>${tr("Araştırma bulunamadı.", "No research found.")}</small>`;
+  const pagination = document.querySelector("#history-pagination");
+  if (!pagination) return;
+  if (totalPages === 1) { pagination.innerHTML = ""; return; }
+  const first = Math.max(1, Math.min(state.historyPage - 2, totalPages - 4));
+  const pages = Array.from({length: Math.min(5, totalPages)}, (_, i) => first + i);
+  const button = (page, label, accessibleLabel = label, disabled = false) =>
+    `<button type="button" data-history-page="${page}" aria-label="${h(accessibleLabel)}" ${disabled ? "disabled" : ""} ${page === state.historyPage && !disabled ? 'aria-current="page"' : ""}>${h(label)}</button>`;
+  pagination.innerHTML = button(state.historyPage - 1, "‹", tr("Önceki sayfa", "Previous page"), state.historyPage === 1)
+    + pages.map(page => button(page, String(page))).join("")
+    + button(state.historyPage + 1, "›", tr("Sonraki sayfa", "Next page"), state.historyPage === totalPages);
 }
 
 function renderConnections() {
@@ -428,6 +444,7 @@ document.addEventListener("submit", event => {
 document.addEventListener("input", event => {
   if (event.target.id === "history-search") {
     state.filter = event.target.value;
+    state.historyPage = 1;
     renderHistory();
   }
   if (event.target.id === "question") {
@@ -435,6 +452,14 @@ document.addEventListener("input", event => {
     state.preset = null;
     updateQuestion();
   }
+});
+
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-history-page]");
+  if (!button || button.disabled) return;
+  state.historyPage = Number(button.dataset.historyPage);
+  renderHistory();
+  document.querySelector(`[data-history-page="${state.historyPage}"]`)?.focus();
 });
 
 document.addEventListener("change", event => {
