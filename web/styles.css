@@ -108,6 +108,14 @@ summary { cursor: pointer; font-weight: 650; }
 .history a:hover, .history a[aria-current=page] { background: var(--pale); }
 .history small { display: block; }
 .history-date { display: block; margin: .85rem 0 .15rem; color: var(--muted); }
+.history-pagination { display: flex; flex-wrap: wrap; gap: .25rem; margin: -.15rem 0 .75rem; }
+.history-pagination button { min-width: 2rem; padding: .25rem .4rem; text-align: center; }
+.history-pagination button[aria-current=page] { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); font-weight: 700; }
+.background-research { margin: .8rem 0; border: 1px solid var(--line); border-left: .25rem solid var(--blue); border-radius: .45rem; background: var(--pale); overflow-wrap: anywhere; }
+.background-research a, .background-research > strong { display: block; padding: .55rem; text-decoration: none; }
+.background-research > small { display: block; padding: 0 .55rem .55rem; }
+.background-research small { display: block; font-size: .82rem; }
+.background-research a:hover { background: var(--surface-subtle); }
 .pill { display: inline-block; border-radius: 3rem; padding: .1rem .55rem; background: var(--pale); color: var(--blue); font-size: .88rem; }
 .good { color: var(--green); background: var(--good-bg); }
 .warn { color: var(--orange); background: var(--warn-bg); }
