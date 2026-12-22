@@ -128,7 +128,6 @@ function renderHome() {
           ${[["web","Web"],["academic",tr("Akademik","Academic")],["technical",tr("Teknik","Technical")],["evidence",tr("Kanıt","Evidence")]].map(([k,l]) =>
             `<label class="check"><input type="checkbox" name="agents" value="${k}" ${(options.agents || []).includes(k) ? "checked" : ""}>${l}</label>`).join("")}
         </fieldset>
-        <div id="doc-picker"></div>
         <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
       </details>
       <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
@@ -140,7 +139,6 @@ function renderHome() {
   updateQuestion();
   renderRecent();
   void estimate();
-  if (typeof fillDocPicker === "function") void fillDocPicker();
 }
 
 function updateQuestion() {
@@ -201,7 +199,6 @@ async function navigate() {
       if (revision === state.revision) renderSettings(settings, catalog, localCatalog);
     } catch (error) { if (revision === state.revision) showError(error); }
   } else if (typeof routeExtra === "function" && routeExtra(here, revision)) {
-    // ek sayfalar (belgeler, akademik arama, değerlendirme, plan onayı) academic.js içinde
   } else {
     const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process|papers|verification|gaps|chat))?$/);
     if (!match) return showError(new Error(tr("Sayfa bulunamadı.", "Page not found.")));
@@ -426,7 +423,7 @@ document.addEventListener("change", event => {
     renderHome();
     return;
   }
-  if (["agents","document_ids"].includes(input.name)) {
+  if (input.name === "agents") {
     state.advancedOpen = true;
     (state.draft.options ||= {})[input.name] = [...form.querySelectorAll(`[name="${input.name}"]:checked`)].map(x => x.value);
     return;
@@ -925,15 +922,12 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     <input id="local-llm-prompt" value="${h(tr("Birebir alıntı doğrulaması halüsinasyonu nasıl azaltır? İki cümlede açıkla.","Briefly explain in two sentences how verbatim quote verification reduces LLM hallucination."))}"></label>
     <button type="button" data-local-llm-test>${tr("Bağımsız çıkarım testi çalıştır","Run independent inference test")}</button>
     <div id="local-llm-test-result" role="status"></div></div>`)}
-    ${card(tr("Akademik kaynaklar ve belge arama (RAG)","Academic sources and document search (RAG)"),`<div class="grid">
+    ${card(tr("Akademik kaynaklar","Academic sources"),`<div class="grid">
     <div><p>${tr("Etkin akademik API'ler","Enabled academic APIs")}: <strong>${h((settings.academic_sources || []).join(", "))}</strong></p>
     <label>${tr("Semantic Scholar API anahtarı (isteğe bağlı)","Semantic Scholar API key (optional)")}
     <input type="password" name="semantic_scholar_api_key" autocomplete="new-password" placeholder="${h(settings.semantic_scholar_key_mask || "")}"></label>
     <small>${tr("Anahtarsız istekler Semantic Scholar tarafından sıkça 429 (oran sınırı) ile reddedilir; arXiv ve Crossref anahtarsız çalışır.","Keyless requests are often rejected by Semantic Scholar with 429 (rate limit); arXiv and Crossref work without a key.")}</small></div>
-    <div><p>${tr("Yerel gömme modeli","Local embedding model")}: <strong>${h(settings.embedding_model || "—")}</strong></p>
-    <p>${tr("PDF boyut sınırı","PDF size limit")}: <strong>${h(settings.max_upload_mb)} MB</strong></p>
-    <p>${tr("Eşzamanlılık","Concurrency")}: ${tr("arama","search")} ${h(settings.concurrency?.search)} · EVREN ${h(settings.concurrency?.evren)} · ${tr("Yerel LLM","Local LLM")} ${h(settings.concurrency?.local_llm)}</p>
-    <small>${tr("Gömme modeli yerel Ollama sunucusunda yoksa sözcüksel (lexical) yedek gömme kullanılır ve bu durum belge kaydında belirtilir.","If the embedding model is unavailable on the local Ollama server, a lexical fallback embedding is used and recorded on the document.")}</small></div></div>`)}
+    <div><p>${tr("Eşzamanlılık","Concurrency")}: ${tr("arama","search")} ${h(settings.concurrency?.search)} · EVREN ${h(settings.concurrency?.evren)} · ${tr("Yerel LLM","Local LLM")} ${h(settings.concurrency?.local_llm)}</p></div></div>`)}
     ${card(tr("Araştırma bütçesi","Research budget"),`<div class="grid">
     ${number("max_model_calls","Model çağrısı","Model calls",1,30)}
     ${number("max_search_calls_fast","Hızlı arama sınırı","Fast search limit",1,20)}

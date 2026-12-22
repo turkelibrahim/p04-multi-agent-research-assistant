@@ -154,12 +154,4 @@ meter { width:4rem; accent-color:var(--blue); }
 .chat li { border:1px solid var(--line); border-radius:.6rem; padding:.6rem .8rem; }
 .chat-user { background:var(--background); }
 #chat-form textarea { min-height:4rem; }
-.eval-layout { grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); }
-.chart { margin:0; }
-.chart svg { width:100%; height:auto; }
-.chart-label, .chart-value { font-size:14px; fill:var(--ink); }
-.chart-na { font-size:13px; fill:var(--muted); font-style:italic; }
-.chart-axis { stroke:var(--line); stroke-width:1; }
-.swatch { display:inline-block; width:.8rem; height:.8rem; border-radius:.2rem; margin-right:.3rem; vertical-align:middle; }
-#doc-upload input[type=file] { border:1px dashed #8998ad; padding:.6rem; }
-@media (max-width:767px) { .eval-layout { grid-template-columns:minmax(0,1fr); } .export-menu > div { left:0; right:auto; } }
+@media (max-width:767px) { .export-menu > div { left:0; right:auto; } }
