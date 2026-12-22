@@ -154,7 +154,7 @@ class HumanLabel(BaseModel):
 class EvalRequest(BaseModel):
     mode: Literal["offline", "live"] = "offline"
     llm_provider: Literal["evren", "local_llm"] | None = None
-    case_ids: list[str] = Field(default_factory=list, max_length=25)
+    case_ids: list[str] | None = Field(default=None, min_length=1, max_length=25)
     # K11: eski 10 soruluk set; K12: 23 vakalık dengeli referans set (yalnızca canlı)
     dataset: Literal["k11", "k12"] = "k11"
     # Yalnızca bu değerlendirme için yerel model; varsayılan model (LOCAL_LLM_MODEL) değiştirilmez
@@ -1202,6 +1202,7 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
 
     @api.get("/api/runs/{run_id}/labels")
     def get_labels(run_id: str) -> dict[str, Any]:
+        _bundle_or_404(run_id)
         return {"labels": repo.human_labels(run_id)}
 
     # --- Akademik rapor dışa aktarımı ---
@@ -1232,6 +1233,12 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
     @api.post("/api/evaluations")
     def start_evaluation(body: EvalRequest, request: Request) -> dict[str, Any]:
         _same_origin(request)
+        from p04_research.eval.runner import validate_case_ids
+
+        try:
+            validate_case_ids(body.dataset, body.case_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if any(j["status"] == "running" for j in eval_jobs.values()):
             raise HTTPException(status_code=409, detail="Bir değerlendirme zaten çalışıyor. / An evaluation is running.")
         provider = body.llm_provider or config.llm_provider

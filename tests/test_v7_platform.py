@@ -278,3 +278,18 @@ def test_migration_keeps_existing_runs_and_adds_v7_tables(tmp_path):
         assert {"documents", "document_chunks", "chat_messages", "paper_comparisons", "eval_results", "human_labels"} <= tables
     again = TestClient(web_app.create_app(base_dir=tmp_path))
     assert again.get(f"/api/runs/{run_id}").status_code == 200
+
+
+def test_missing_run_has_no_label_collection(client):
+    assert client.get("/api/runs/missing/labels").status_code == 404
+
+
+@pytest.mark.parametrize("ids", [[], ["missing"], ["Q01", "missing"]])
+def test_invalid_evaluation_never_starts_or_persists(client, ids):
+    from p04_research.eval.runner import run_benchmark
+
+    before = client.get("/api/evaluations").json()
+    assert client.post("/api/evaluations", json={"case_ids": ids}).status_code == 422
+    assert client.get("/api/evaluations").json() == before
+    with pytest.raises(ValueError):
+        run_benchmark(case_ids=ids)

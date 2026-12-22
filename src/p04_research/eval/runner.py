@@ -134,6 +134,21 @@ def _render_summary_markdown(
     return "\n".join(lines)
 
 
+def validate_case_ids(dataset: str, case_ids: list[str] | None) -> None:
+    if dataset == "k12":
+        from p04_research.eval.benchmark_v2 import REFERENCE_CASES
+
+        cases = REFERENCE_CASES
+    elif dataset == "k11":
+        cases = BENCHMARK_CASES
+    else:
+        raise ValueError("Bilinmeyen veri seti.")
+    if not cases or case_ids == []:
+        raise ValueError("En az bir değerlendirme vakası seçin.")
+    if set(case_ids or ()) - {case.case_id for case in cases}:
+        raise ValueError("Seçilen veri setinde bulunmayan vaka kimliği var.")
+
+
 def run_benchmark(
     mode: str = "offline",
     config: AppConfig | None = None,
@@ -152,6 +167,7 @@ def run_benchmark(
     çalışır; arama sonucu değişkenliği bu sayede ortadan kalkar. Çevrimdışı mod betik tabanlı bir boru hattı
     sınamasıdır (simülasyon) ve model kalitesi ölçümü değildir.
     """
+    validate_case_ids(dataset, case_ids)
     cfg = config or load_config()
     if provider:
         from dataclasses import replace as _replace
