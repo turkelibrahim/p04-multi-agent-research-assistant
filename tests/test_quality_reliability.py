@@ -1,4 +1,4 @@
-"""Araştırma kalitesi ve güvenilirlik iyileştirmeleri (K12 veri seti, denetçi, çelişki, OCR, enjeksiyon, akademik filtre).
+"""Araştırma kalitesi ve güvenilirlik iyileştirmeleri (K12 veri seti, denetçi, çelişki, enjeksiyon, akademik filtre).
 
 Tüm testler ağ ve model gerektirmez; veritabanı her testte ``tmp_path`` altında ayrı oluşturulur.
 EVREN canlı testi yalnızca EVREN_API_KEY tanımlıysa çalışır, aksi halde atlanır (sonuç PARTIAL kalır).

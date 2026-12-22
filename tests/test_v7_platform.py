@@ -1,4 +1,4 @@
-"""Faz 3-7: PDF/RAG, kanıta dayalı soru-cevap, makale karşılaştırma, HITL, sohbet, akademik rapor ve değerlendirme."""
+"""Kanıta dayalı soru-cevap, makale karşılaştırma, HITL, sohbet, akademik rapor ve değerlendirme."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def test_claim_status_labels_separate_accuracy_from_credibility():
     assert quote_claim_overlap("Revenue grew 12%", ["Revenue grew 15%"]) < 1
 
 
-# --- API: belgeler, HITL, karşılaştırma, sohbet, dışa aktarım, değerlendirme ------------------
+# --- API: HITL, karşılaştırma, sohbet, dışa aktarım, değerlendirme ------------------
 
 
 @pytest.fixture()

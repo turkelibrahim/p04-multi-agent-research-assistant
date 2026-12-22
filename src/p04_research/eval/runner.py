@@ -289,17 +289,22 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("data/eval_output"))
     parser.add_argument("--human-scores", type=Path, default=None)
     parser.add_argument("--provider", choices=["evren", "local_llm"], default=None)
-    parser.add_argument("--cases", default="", help="Virgülle ayrılmış vaka kimlikleri (ör. Q01,Q02)")
+    parser.add_argument("--cases", help="Virgülle ayrılmış vaka kimlikleri (ör. Q01,Q02)")
     parser.add_argument("--dataset", choices=["k11", "k12"], default="k11")
     parser.add_argument("--local-model", default=None, help="Yalnızca bu çalıştırma için yerel model (ör. qwen2.5:7b)")
     args = parser.parse_args()
 
+    selected = None if args.cases is None else [c.strip() for c in args.cases.split(",") if c.strip()]
+    try:
+        validate_case_ids(args.dataset, selected)
+    except ValueError as exc:
+        parser.error(str(exc))
     single_m, multi_m, summary_path = run_benchmark(
         mode=args.mode,
         output_dir=args.output_dir,
         human_scores_path=args.human_scores,
         provider=args.provider,
-        case_ids=[c.strip() for c in args.cases.split(",") if c.strip()] or None,
+        case_ids=selected,
         dataset=args.dataset,
         local_model=args.local_model,
     )
@@ -308,8 +313,8 @@ def main() -> None:
             r = m.reference
             print(f"{label} K12 -> kesinlik {r['factual_precision']}, olgu kapsamı {r['fact_recall']}, tuzak {r['trap_rate']}, "
                   f"çelişki işareti {r['conflict_flag_rate']}, kaçınma {r['abstention_rate']}, token {m.total_tokens_reported}")
-    print(f"Tek Ajan -> Tamamlanan: {single_m.completed_cases}/10, İddia: {single_m.total_claims}, Alıntı: {single_m.quote_match_rate}")
-    print(f"Çok Ajan -> Tamamlanan: {multi_m.completed_cases}/10, İddia: {multi_m.total_claims}, Alıntı: {multi_m.quote_match_rate}")
+    print(f"Tek Ajan -> Tamamlanan: {single_m.completed_cases}/{single_m.total_cases}, İddia: {single_m.total_claims}, Alıntı: {single_m.quote_match_rate}")
+    print(f"Çok Ajan -> Tamamlanan: {multi_m.completed_cases}/{multi_m.total_cases}, İddia: {multi_m.total_claims}, Alıntı: {multi_m.quote_match_rate}")
     if summary_path:
         print(f"Rapor yazıldı: {summary_path}")
 

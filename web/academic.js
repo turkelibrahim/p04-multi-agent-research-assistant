@@ -8,7 +8,6 @@ const AGENT_NAMES = {
 };
 const agentName = key => AGENT_NAMES[key] ? tr(...AGENT_NAMES[key]) : key;
 const providerOptions = () => [["evren", tr("EVREN (Uzak API)", "EVREN (Remote API)")], ["local_llm", tr("Okul LLM (OpenAI uyumlu)", "School LLM (OpenAI compatible)")]];
-const pct = value => value == null ? "—" : Math.round(value * 100) + "%";
 const postJson = (path, body) => api(path, {method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body)});
 
 // ---------- Gezinme ----------
