@@ -4,7 +4,7 @@ const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
   config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
-  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
+  runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null, activeResearch: null,
 };
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -13,6 +13,11 @@ const tr = (turkish, english) => state.draft.language === "en" ? english : turki
 const name = () => tr("Araştırma Asistanı", "Research Assistant");
 const route = () => location.hash.slice(1) || "/";
 const runLink = (id, tab = "") => "#/run/" + encodeURIComponent(id) + (tab ? "/" + tab : "");
+const viewedRunTab = id => {
+  const path = route().split("?")[0];
+  const base = "/run/" + encodeURIComponent(id);
+  return path === base ? "report" : path.startsWith(base + "/") ? path.slice(base.length + 1) : null;
+};
 const tag = (label, kind = "") => `<span class="pill ${kind}">${h(label)}</span>`;
 const announce = (message) => { document.querySelector("#announcement").textContent = message; };
 const modeName = (mode) => mode === "live" ? tr("Canlı", "Live") : "Demo";
@@ -31,12 +36,28 @@ function renderSidebar() {
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
   sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
     ${typeof mainNav === "function" ? mainNav() : ""}
+    <div id="background-research" aria-live="polite"></div>
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer">
       <a href="#/settings">${tr("Ayarlar", "Settings")}</a><div class="row" id="connection-summary"></div>
     </div>`;
   renderHistory();
   renderConnections();
+  renderBackgroundResearch();
+}
+
+function renderBackgroundResearch() {
+  const target = document.querySelector("#background-research");
+  if (!target) return;
+  const job = state.activeResearch;
+  if (!job) { target.innerHTML = ""; return; }
+  const status = job.status === "completed" ? tr("Araştırma tamamlandı", "Research complete")
+    : job.status === "failed" ? tr("Araştırma tamamlanamadı", "Research failed")
+      : job.status === "cancelled" ? tr("Araştırma durduruldu", "Research stopped")
+        : tr("Araştırma sürüyor", "Research in progress");
+  const label = `<strong>${status}</strong><small>${h(job.question)}</small>`;
+  target.innerHTML = `<div class="background-research">${job.run_id
+    ? `<a href="${runLink(job.run_id)}">${label}</a>` : label}</div>`;
 }
 
 function renderHistory() {
@@ -542,11 +563,48 @@ function pollRun(id, revision) {
   }, 1200);
 }
 
+function pollBackgroundRun(id, job) {
+  setTimeout(async () => {
+    if (state.activeResearch !== job) return;
+    try {
+      const bundle = await api("/api/runs/" + encodeURIComponent(id));
+      if (state.activeResearch !== job) return;
+      if (bundle.job) {
+        job.status = bundle.job.status;
+        job.events = bundle.job.events || job.events;
+        job.message = bundle.job.message;
+        if (viewedRunTab(id) !== null) showProgress(bundle.job);
+        renderBackgroundResearch();
+        if (["running", "stopping"].includes(job.status)) pollBackgroundRun(id, job);
+      } else {
+        job.status = "completed";
+        state.run = bundle;
+        const tab = viewedRunTab(id);
+        if (tab !== null) showRun(bundle, tab);
+        renderBackgroundResearch();
+        void refreshRuns();
+      }
+    } catch (error) {
+      if (state.activeResearch !== job) return;
+      if (state.pollDeadline > Date.now()) pollBackgroundRun(id, job);
+      else {
+        job.status = "failed";
+        job.message = error.message;
+        renderBackgroundResearch();
+      }
+    }
+  }, 1200);
+}
+
 async function startResearch(draft) {
   if (state.launching) return;
   state.launching = true;
   state.started = Date.now();
+  const launchRoute = route();
+  const launchRevision = state.revision;
   const job = {question: draft.question, status:"running", events:[]};
+  state.activeResearch = job;
+  renderBackgroundResearch();
   let done = false;
   showProgress(job);
   main.focus({preventScroll:true});
@@ -572,37 +630,49 @@ async function startResearch(draft) {
         if (event.type === "started") {
           job.run_id = event.run_id;
           state.streaming = event.run_id;
-          history.pushState(null, "", runLink(event.run_id));
-          state.route = route();
+          if (route() === launchRoute && state.revision === launchRevision) {
+            history.pushState(null, "", runLink(event.run_id));
+            state.route = route();
+          }
+          renderBackgroundResearch();
         } else if (event.type === "event") {
           job.events.push(event);
         } else if (event.type === "complete") {
           done = true;
+          job.status = "completed";
           state.run = event.data;
-          if (route() === "/run/" + job.run_id) showRun(event.data, "report");
+          const tab = viewedRunTab(job.run_id);
+          if (tab !== null) showRun(event.data, tab);
+          renderBackgroundResearch();
           void refreshRuns();
         } else if (event.type === "cancelled" || event.type === "error") {
           done = true;
           job.status = event.type === "error" ? "failed" : "cancelled";
           job.message = event.message;
-          if (route() === "/run/" + job.run_id) showProgress(job);
+          if (viewedRunTab(job.run_id) !== null) showProgress(job);
+          renderBackgroundResearch();
         }
       }
-      if (!done && (!job.run_id || route() === "/run/" + job.run_id)) showProgress(job);
+      if (!done && job.run_id && viewedRunTab(job.run_id) !== null) showProgress(job);
     }
     if (!done) throw new Error(tr("Akış tamamlanmadan kapandı.", "The stream ended early."));
     await reader.cancel().catch(() => {});
   } catch (error) {
-    if (job.run_id && route() === "/run/" + job.run_id) {
-      showProgress({...job, reconnecting:true});
+    if (job.run_id) {
+      if (viewedRunTab(job.run_id) !== null) showProgress({...job, reconnecting:true});
       state.pollDeadline = Date.now() + 360000;
-      pollRun(job.run_id, state.revision);
+      pollBackgroundRun(job.run_id, job);
     } else if (!job.run_id) {
-      renderHome();
-      const alert = document.querySelector("#form-error");
-      alert.hidden = false;
-      alert.textContent = error.message;
-      document.querySelector("#question")?.focus();
+      job.status = "failed";
+      job.message = error.message;
+      renderBackgroundResearch();
+      if (route() === launchRoute && state.revision === launchRevision) {
+        renderHome();
+        const alert = document.querySelector("#form-error");
+        alert.hidden = false;
+        alert.textContent = error.message;
+        document.querySelector("#question")?.focus();
+      }
     }
   } finally {
     state.streaming = null;
