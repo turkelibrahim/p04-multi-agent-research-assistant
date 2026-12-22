@@ -23,6 +23,7 @@ from p04_research.models import (
     AnalystOutput,
     ClaimRecord,
     EvidenceChunk,
+    ExtractedClaimLLM,
     PlannerOutput,
     ReporterSynthesisOutput,
     SourceRecord,
@@ -439,7 +440,24 @@ class EvrenLLMProvider:
             choice = (data.get("choices") or [{}])[0]
             content = (choice.get("message") or {}).get("content") or ""
             try:
-                parsed = text_format.model_validate(extract_json_object(content))
+                content_obj = extract_json_object(content)
+                try:
+                    parsed = text_format.model_validate(content_obj)
+                except ValidationError:
+                    # A small model can add one incomplete claim to an otherwise
+                    # useful batch. Keep only claims that satisfy the contract;
+                    # the workflow still checks their source and chunk IDs.
+                    if text_format is not AnalystOutput or not isinstance(content_obj.get("claims"), list):
+                        raise
+                    valid_claims = []
+                    for raw_claim in content_obj["claims"]:
+                        try:
+                            valid_claims.append(ExtractedClaimLLM.model_validate(raw_claim))
+                        except ValidationError:
+                            continue
+                    if not valid_claims:
+                        raise
+                    parsed = AnalystOutput(claims=valid_claims)
             except (ValueError, ValidationError) as exc:
                 if allow_retry and not repair_used:
                     repair_used = True

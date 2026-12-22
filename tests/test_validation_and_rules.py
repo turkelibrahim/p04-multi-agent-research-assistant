@@ -16,9 +16,11 @@ from p04_research.models import (
 from p04_research.verification_rules import (
     compute_content_fingerprint,
     enforce_verification_guardrails,
+    is_rector_identity_question,
     is_quote_cut_at_boundary,
     normalize_url,
     quote_matches_source,
+    rector_identity_name,
     truncate_source_text,
 )
 
@@ -48,6 +50,23 @@ def test_redact_secrets():
     assert "sk\x2dtest" not in masked
     assert "tvly\x2dabcd" not in masked
     assert "[GIZLI_ANAHTAR]" in masked
+
+
+def test_rector_identity_requires_a_person_named_in_the_quote():
+    question = "Ankara Bilim Üniversitesinin rektörü kim?"
+    assert is_rector_identity_question(question)
+    assert rector_identity_name(
+        "Ankara Bilim Üniversitesinin rektörünün görev süresi 35 yıl 4 aydır.",
+        "Experience: 35 years 4 months", question,
+    ) is None
+    assert rector_identity_name(
+        "Prof. Dr. Cem Harun Meydan Ankara Bilim Üniversitesi rektör vekilidir.",
+        "Prof. Dr. Cem Harun Meydan — Rektör Vekili", question,
+    ) == "Cem Harun Meydan"
+    assert rector_identity_name(
+        "Prof. Dr. Cem Harun Meydan Ankara Bilim Üniversitesi rektörüdür.",
+        "Prof. Dr. Cem Harun Meydan — Rektör Vekili", question,
+    ) is None
 
 
 def test_normalize_url_and_duplicate_fingerprint():

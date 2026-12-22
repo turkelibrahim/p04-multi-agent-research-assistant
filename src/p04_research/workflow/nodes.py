@@ -46,6 +46,7 @@ from p04_research.verification_rules import (
     enforce_verification_guardrails,
     evaluate_source_quality_and_relevance,
     extract_topic,
+    is_rector_identity_question,
     is_review_source,
     normalize_url,
     normalize_whitespace_nfc,
@@ -58,6 +59,14 @@ from p04_research.workflow.state import ResearchGraphState
 
 EventCallback = Callable[[RunEvent], None]
 _CITATION_TAG_RE = re.compile(r"\[(S\d+)\]")
+
+
+def _rector_lookup_subject(question: str) -> str | None:
+    if not is_rector_identity_question(question):
+        return None
+    subject = re.split(r"rektör", question, maxsplit=1, flags=re.IGNORECASE)[0].strip(" ?'’")
+    subject = re.sub(r"üniversitesinin$", "üniversitesi", subject, flags=re.IGNORECASE)
+    return subject.strip() or None
 
 
 def _utc_now_iso() -> str:
@@ -270,6 +279,28 @@ def make_nodes(
             )
             sub_questions = _deduplicate_sub_questions(plan_out.sub_questions)
             queries = [q.strip() for q in plan_out.initial_queries if q.strip()][:max_q]
+            rector_subject = _rector_lookup_subject(state["question"])
+            if rector_subject and state["mode"] == "live":
+                year = datetime.now(UTC).year
+                queries = [
+                    f"{rector_subject} rektör vekili {year}",
+                    f"{rector_subject} rektörlük resmi site",
+                    f"{rector_subject} güncel rektörü kim",
+                ][:max_q]
+                sub_questions = [
+                    SubQuestion(
+                        sq_id="SQ1", order_index=1,
+                        text=f"{rector_subject} kurumunun güncel rektörü veya rektör vekili kimdir?",
+                        search_intent="Güncel kişinin adını ve unvanını bul",
+                        required_evidence="Kurumun resmî yönetim sayfasındaki ad ve unvan",
+                    ),
+                    SubQuestion(
+                        sq_id="SQ2", order_index=2,
+                        text="Resmî ve tarihli kaynaklar bu kişinin görevini doğruluyor mu?",
+                        search_intent="Eski görevli kayıtlarını güncel kayıttan ayır",
+                        required_evidence="Tarihli kurumsal açıklama veya atama kaydı",
+                    ),
+                ]
             if not queries:
                 queries = [state["question"][:180]]
             dur = int((time.monotonic() - t0) * 1000)
