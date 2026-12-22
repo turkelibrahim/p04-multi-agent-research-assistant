@@ -385,6 +385,9 @@ class AcademicSearchProvider:
         attempts = 0
         while True:
             _LIMITERS[api].wait(self._sleep)
+            # Kuyrukta beklerken başka bir ajan 429 almış olabilir.
+            if api == "semantic_scholar" and CIRCUIT.remaining(api) > 0:
+                raise ProviderError("rate_limit", "Semantic Scholar geçici olarak atlanıyor.", True)
             with self._count_lock:
                 self.requests_sent += 1
             try:
@@ -399,6 +402,12 @@ class AcademicSearchProvider:
             except httpx.RequestError as exc:
                 CIRCUIT.open(api, FAILURE_COOLDOWN_SEC)
                 raise ProviderError("network_error", f"{api} servisine ulaşılamadı: {type(exc).__name__}", True) from exc
+            if resp.status_code == 429 and api == "semantic_scholar":
+                retry_after = resp.headers.get("retry-after", "").strip()
+                if retry_after.isascii() and retry_after.isdigit() and float(retry_after) > 10:
+                    cooldown = min(86400, float(retry_after))
+                    CIRCUIT.open(api, cooldown)
+                    raise ProviderError("rate_limit", f"Semantic Scholar HTTP 429: {cooldown:.0f} sn atlanıyor.", True)
             if resp.status_code == 429 and api == "semantic_scholar" and not self.config.semantic_scholar_api_key:
                 CIRCUIT.open(api, S2_KEYLESS_COOLDOWN_SEC)
                 raise ProviderError("rate_limit", "semantic_scholar HTTP 429 (anahtarsız istek sınırı); servis geçici olarak atlanıyor.", True)
@@ -406,7 +415,7 @@ class AcademicSearchProvider:
                 if attempts < len(self.retry_delays):
                     retry_after = resp.headers.get("retry-after")
                     try:
-                        delay = min(10.0, float(retry_after)) if retry_after else self.retry_delays[attempts]
+                        delay = max(0.0, min(10.0, float(retry_after))) if retry_after else self.retry_delays[attempts]
                     except ValueError:
                         delay = self.retry_delays[attempts]
                     self._sleep(delay)

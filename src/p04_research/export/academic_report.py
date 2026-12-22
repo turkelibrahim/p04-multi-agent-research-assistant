@@ -273,8 +273,9 @@ def build_sections(bundle: RunBundle, style: str = "apa", comparison: dict | Non
                    f"{duplicates} duplicates separated. This is not a preregistered systematic review.")
     if agents:
         names = AGENT_NAMES[lang]
+        states = {"completed": "tamamlandı", "failed": "başarısız"} if tr else {}
         method.append(("Çalışan araştırma ajanları: " if tr else "Research agents: ") + "; ".join(
-            f"{names.get(a.agent, a.agent)} ({a.status}, {a.sources_found} " + ("kaynak)" if tr else "sources)") for a in agents))
+            f"{names.get(a.agent, a.agent)} ({states.get(a.status, a.status)}, {a.sources_found} " + ("kaynak)" if tr else "sources)") for a in agents))
     if academic_scope and any(s.academic.content_scope == "abstract_only" for s in academic_scope):
         method.append("Tam metnine erişilemeyen akademik kaynaklarda yalnızca özet kullanılmıştır." if tr
                       else "For academic sources without accessible full text, only the abstract was used.")
@@ -380,7 +381,8 @@ def build_sections(bundle: RunBundle, style: str = "apa", comparison: dict | Non
         sections.append(Section("conflicts", H["conflicts"], [rep.conflict_analysis[0].cause_basis], bullets=bullets))
 
     if rep.research_gaps or rep.future_questions:
-        bullets = [f"{g.description} ({'kanıt düzeyi' if tr else 'evidence strength'}: {g.evidence_strength})"
+        strengths = {"weak": "zayıf", "moderate": "orta", "strong": "güçlü"} if tr else {}
+        bullets = [f"{g.description} ({'kanıt düzeyi' if tr else 'evidence strength'}: {strengths.get(g.evidence_strength, g.evidence_strength)})"
                    for g in rep.research_gaps]
         bullets += [("Gelecek araştırma sorusu: " if tr else "Future research question: ") + q for q in rep.future_questions]
         sections.append(Section("gaps", H["gaps"], [rep.gap_evidence_note], bullets=bullets))

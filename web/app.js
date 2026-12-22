@@ -4,8 +4,7 @@ const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
   config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
-  runs: [], filter: "", historyPage: 1, run: null, route: "/", revision: 0, preset: null,
-  parent: null, activeResearch: null, connectionsOpen: false,
+  runs: [], filter: "", historyPage: 1, connectionsOpen: false, run: null, route: "/", revision: 0, preset: null, parent: null,
 };
 const historyPageSize = 5;
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
@@ -24,34 +23,6 @@ const tag = (label, kind = "") => `<span class="pill ${kind}">${h(label)}</span>
 const announce = (message) => { document.querySelector("#announcement").textContent = message; };
 const modeName = (mode) => mode === "live" ? tr("Canlı", "Live") : "Demo";
 const locale = () => state.draft.language === "en" ? "en-US" : "tr-TR";
-const THEME_ICONS = {
-  sun: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
-  moon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg>',
-};
-const currentTheme = () => document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-function applyTheme(theme, persist = false) {
-  const next = theme === "dark" ? "dark" : "light";
-  document.documentElement.dataset.theme = next;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", next === "dark" ? "#0b1120" : "#f3f5f8");
-  if (persist) {
-    try { localStorage.setItem("p04_theme", next); } catch {}
-  }
-  const btn = document.querySelector("[data-toggle-theme]");
-  if (btn) {
-    const isDark = next === "dark";
-    const label = isDark ? tr("Açık temaya geç", "Switch to light theme") : tr("Koyu temaya geç", "Switch to dark theme");
-    btn.innerHTML = isDark ? THEME_ICONS.sun : THEME_ICONS.moon;
-    btn.setAttribute("aria-label", label);
-    btn.setAttribute("title", label);
-    btn.setAttribute("aria-pressed", String(isDark));
-  }
-}
-try {
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", event => {
-    try { if (localStorage.getItem("p04_theme")) return; } catch {}
-    applyTheme(event.matches ? "dark" : "light");
-  });
-} catch {}
 
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -63,43 +34,47 @@ async function api(path, options) {
 }
 
 function renderSidebar() {
-  const isDark = currentTheme() === "dark";
-  const themeLabel = isDark ? tr("Açık temaya geç", "Switch to light theme") : tr("Koyu temaya geç", "Switch to dark theme");
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
-  sidebar.innerHTML = `<div class="sidebar-head">
-      <a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
-      <button type="button" class="theme-toggle" data-toggle-theme aria-label="${h(themeLabel)}" title="${h(themeLabel)}" aria-pressed="${isDark}">${isDark ? THEME_ICONS.sun : THEME_ICONS.moon}</button>
-    </div>
+  sidebar.innerHTML = `<div class="brand-row"><a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+    <button type="button" id="theme-toggle" data-toggle-theme data-dark="${tr("Karanlık temaya geç","Switch to dark theme")}" data-light="${tr("Aydınlık temaya geç","Switch to light theme")}">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path class="moon" d="M21 13a9 9 0 1 1-10-10 7.5 7.5 0 0 0 10 10Z"/>
+        <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+      </svg>
+    </button></div>
     ${typeof mainNav === "function" ? mainNav() : ""}
-    <div id="background-research" aria-live="polite"></div>
+    <div id="background-research" role="status" hidden></div>
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div>
     <nav class="history-pagination" id="history-pagination" aria-label="${tr("Geçmiş sayfaları", "History pages")}"></nav>
-    <div class="sidebar-footer">
+    <div class="sidebar-footer" hidden>
       <button type="button" class="sidebar-footer-title" data-toggle-connections aria-expanded="${Boolean(state.connectionsOpen)}" aria-controls="connection-summary">
         <span>${tr("Bağlantılar", "Connections")}</span><span class="sidebar-footer-chevron" aria-hidden="true">›</span>
       </button><div class="row" id="connection-summary" ${state.connectionsOpen ? "" : "hidden"}></div>
     </div>`;
+  if (typeof applyTheme === "function") applyTheme(document.documentElement.dataset.theme);
   renderHistory();
   renderConnections();
-  renderBackgroundResearch();
 }
 
-function renderBackgroundResearch() {
-  const target = document.querySelector("#background-research");
-  if (!target) return;
-  const job = state.activeResearch;
-  if (!job) { target.innerHTML = ""; return; }
-  const status = job.status === "completed" ? tr("Araştırma tamamlandı", "Research complete")
+function renderBackgroundRun() {
+  const panel = document.querySelector("#background-research");
+  if (!panel) return;
+  const job = state.activeJob;
+  panel.hidden = !job || (job.run_id && viewedRunTab(job.run_id) !== null);
+  if (panel.hidden) return;
+  const title = job.status === "completed" ? tr("Araştırma tamamlandı · Rapor hazır", "Research complete · Report ready")
     : job.status === "failed" ? tr("Araştırma tamamlanamadı", "Research failed")
-      : job.status === "cancelled" ? tr("Araştırma durduruldu", "Research stopped")
-        : tr("Araştırma sürüyor", "Research in progress");
-  const label = `<strong>${status}</strong><small>${h(job.question)}</small>`;
-  target.innerHTML = `<div class="background-research">${job.run_id
-    ? `<a href="${runLink(job.run_id)}">${label}</a>` : label}</div>`;
+    : job.status === "unknown" ? tr("Durum alınamadı", "Status unavailable")
+    : job.status === "cancelled" ? tr("Araştırma durduruldu", "Research stopped")
+    : job.run_id ? tr("Araştırma sürüyor", "Research in progress") : tr("Araştırma başlatılıyor…", "Starting research…");
+  const link = job.run_id ? `<a href="${runLink(job.run_id)}">${job.status === "completed"
+    ? tr("Raporu aç", "Open report") : tr("Araştırmaya dön", "Return to research")} →</a>` : "";
+  panel.innerHTML = `<strong>${title}</strong><small>${h(job.question)}</small>${link}`;
 }
 
 function renderHistory() {
+  renderBackgroundRun();
   const list = document.querySelector("#history-list");
   if (!list) return;
   let day = "";
@@ -168,15 +143,15 @@ function renderHome() {
   const presets = state.config?.presets || [];
   const onboarding = state.config && (!state.config.has_llm_key || !state.config.has_tavily_key)
     ? card(tr("İlk araştırmanı başlat","Start your first research"),`<img class="onboarding-logo" src="/static/logo.svg" alt="" width="48" height="48"><ol><li>${tr("Hazır bir soruyu seçerek Demo modunu dene.","Try Demo with a sample question.")}</li>
-      <li><a href="#/settings">${tr("Canlı araştırma bağlantılarını ayarla","Set up live research connections")}</a>
-      ${tr(" ve bağlantıları test et."," and test the connections.")}</li></ol>`) : "";
-  main.innerHTML = `<h1>${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
+      <li>${tr("Canlı araştırma için API anahtarlarını .env dosyasında yapılandır.","Configure live research API keys in the .env file.")}</li></ol>`) : "";
+  main.innerHTML = `<h1 class="research-title">${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
     <form class="card" id="research" novalidate>
-      <label for="question">${tr("Araştırma sorusu", "Research question")}</label>
+      <label class="question-label" for="question"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>${tr("Araştırma sorusu", "Research question")}</label>
+      <div class="question-box">
       <textarea id="question" name="question" maxlength="2000" aria-describedby="question-info form-error" placeholder="${tr("Örneğin Anıtkabir nasıl inşa edildi?", "For example, how was Anıtkabir built?")}">${h(d.question)}</textarea>
-      <div class="row between muted" id="question-info"><span id="question-type"></span><span id="question-count"></span></div>
+      <div class="row between muted" id="question-info"><span id="question-type"></span><span id="question-count"></span></div></div>
       <p id="form-error" class="bad" role="alert" hidden></p>
-      <div class="row">
+      <div class="research-fields">
         ${select("mode", tr("Mod", "Mode"), [["live",tr("Canlı Web","Live Web")],["demo","Demo"]], d.mode)}
         ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), [["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]], d.llm_provider || "evren")}
         ${select("depth", tr("Derinlik", "Depth"), [["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]], d.depth)}
@@ -186,46 +161,30 @@ function renderHome() {
       <label class="check"><input type="checkbox" name="review_plan" ${d.review_plan ? "checked" : ""}>
         ${tr("Başlamadan önce araştırma planını incele ve onayla","Review and approve the research plan before starting")}</label>
       ${d.mode === "demo" && (options.research_mode || "web") !== "web" ? `<p class="muted"><small>${tr("Demo modu sabit web kaynaklarıyla çalışır; akademik/hibrit kapsam yalnızca canlı modda uygulanır.","Demo mode uses fixed web sources; academic/hybrid scope applies only in live mode.")}</small></p>` : ""}
-      <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
+      <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
         <div class="grid">
           ${select("source_priority", tr("Kaynak önceliği", "Source priority"), [["balanced",tr("Dengeli","Balanced")],["official",tr("Resmî","Official")],["academic",tr("Akademik","Academic")]], options.source_priority || "balanced")}
           <label>${tr("Başlangıç tarihi","Start date")}<input type="date" name="start_date" value="${h(options.start_date)}"></label>
           <label>${tr("Bitiş tarihi","End date")}<input type="date" name="end_date" value="${h(options.end_date)}"></label>
-          <label>${tr("Hariç tutulacak alan adları","Excluded domains")}<input name="excluded_domains" value="${h(options.excluded_domains?.join(", "))}" placeholder="example.org"></label>
           <label>${tr("Yayın yılı (başlangıç)","Publication year (from)")}<input type="number" name="year_from" min="1800" max="2100" value="${h(options.year_from)}"></label>
           <label>${tr("Yayın yılı (bitiş)","Publication year (to)")}<input type="number" name="year_to" min="1800" max="2100" value="${h(options.year_to)}"></label>
-          <label>${tr("Dahil edilecek DOI'ler","DOIs to include")}<input name="included_dois" value="${h(options.included_dois?.join(", "))}" placeholder="10.1000/xyz123"></label>
-          <label>${tr("Hariç tutulacak URL'ler","URLs to exclude")}<input name="excluded_urls" value="${h(options.excluded_urls?.join(" "))}" placeholder="https://…"></label>
         </div>
-        <fieldset class="agent-pick"><legend>${tr("Ajanlar (boş bırakılırsa planlayıcı seçer)","Agents (planner chooses if left empty)")}</legend>
-          ${[["web","Web"],["academic",tr("Akademik","Academic")],["technical",tr("Teknik","Technical")],["evidence",tr("Kanıt","Evidence")]].map(([k,l]) =>
-            `<label class="check"><input type="checkbox" name="agents" value="${k}" ${(options.agents || []).includes(k) ? "checked" : ""}>${l}</label>`).join("")}
-        </fieldset>
-        <div id="doc-picker"></div>
         <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
       </details>
-      <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
+      <div class="row between research-actions"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></div>
     </form>
     <section class="card"><h2>${tr("Örnek sorular", "Sample questions")}</h2><div class="grid">
       ${presets.map(p => `<button type="button" class="sample" data-preset="${h(p.key)}">${h(tr(p.label,p.label_en))}</button>`).join("")}
-    </div></section>
-    <section class="card"><h2>${tr("Son araştırmalar", "Recent research")}</h2><div id="recent-runs"></div></section>`;
+    </div></section>`;
+  const advanced = document.querySelector("#advanced");
+  advanced.addEventListener("toggle", () => { state.advancedOpen = advanced.open; });
   updateQuestion();
-  renderRecent();
   void estimate();
-  if (typeof fillDocPicker === "function") void fillDocPicker();
 }
 
 function updateQuestion() {
   document.querySelector("#question-count").textContent = Array.from(state.draft.question).length + "/2000";
   document.querySelector("#question-type").textContent = questionType(state.draft.question);
-}
-
-function renderRecent() {
-  const el = document.querySelector("#recent-runs");
-  if (el) el.innerHTML = state.runs.slice(0, 5).map(item =>
-    `<p><a href="${runLink(item.run_id)}">${h(item.display_title)}</a> · ${modeName(item.mode)}</p>`,
-  ).join("") || `<p class="muted">${tr("Henüz kayıt yok.", "No records yet.")}</p>`;
 }
 
 async function estimate() {
@@ -245,7 +204,6 @@ async function refreshRuns() {
   try {
     state.runs = (await api("/api/runs")).runs;
     renderHistory();
-    renderRecent();
   } catch (error) { announce(error.message); }
 }
 
@@ -274,14 +232,20 @@ async function navigate() {
       if (revision === state.revision) renderSettings(settings, catalog, localCatalog);
     } catch (error) { if (revision === state.revision) showError(error); }
   } else if (typeof routeExtra === "function" && routeExtra(here, revision)) {
-    // ek sayfalar (belgeler, akademik arama, değerlendirme, plan onayı) academic.js içinde
   } else {
     const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process|papers|verification|gaps|chat))?$/);
     if (!match) return showError(new Error(tr("Sayfa bulunamadı.", "Page not found.")));
     const id = decodeURIComponent(match[1]);
+    if (state.streaming === id && state.activeJob?.status === "running") {
+      showProgress(state.activeJob);
+      main.focus({preventScroll:true});
+      return;
+    }
+    if (state.activeJob?.run_id === id) state.activeJob = null;
     try {
-      state.run = await api("/api/runs/" + encodeURIComponent(id));
+      const result = await api("/api/runs/" + encodeURIComponent(id));
       if (revision !== state.revision) return;
+      state.run = result;
       if (state.run.job) {
         state.pollDeadline = Date.now() + 360000;
         showProgress(state.run.job);
@@ -402,7 +366,6 @@ function showRun(bundle, tab = "report") {
     <strong>${budget ? tr("Bütçe doldu veya süre aşıldı. Elde edilen bulgular gösteriliyor.","Budget or time limit reached. Available findings are shown.") :
       tr("Araştırma tamamlanamadı.","Research could not complete.")}</strong>
     <details><summary>${tr("Ayrıntılar","Details")}</summary>${h(m.error_message)}</details>
-    ${m.llm_engine==="evren" ? `<a href="#/settings">${tr("Bağlantı ve bütçe ayarları","Connection and budget settings")}</a>` : ""}
     <button type="button" data-rerun="same">${tr("Tekrar dene","Try again")}</button></div>` : "";
   const noSources = !m.source_count && !m.error_message ? `<p class="warn alert">${tr("Kaynak bulunamadı. Soruyu genişleterek tekrar dene.","No sources found. Try broadening the question.")}</p>` : "";
   const score = report?.quality_score;
@@ -497,7 +460,6 @@ document.addEventListener("click", event => {
   renderHistory();
   document.querySelector(`[data-history-page="${state.historyPage}"]`)?.focus();
 });
-
 document.addEventListener("change", event => {
   const form = event.target.closest("#research");
   if (!form) return;
@@ -508,7 +470,7 @@ document.addEventListener("change", event => {
     renderHome();
     return;
   }
-  if (["agents","document_ids"].includes(input.name)) {
+  if (input.name === "agents") {
     state.advancedOpen = true;
     (state.draft.options ||= {})[input.name] = [...form.querySelectorAll(`[name="${input.name}"]:checked`)].map(x => x.value);
     return;
@@ -533,12 +495,6 @@ document.addEventListener("change", event => {
 });
 
 document.addEventListener("click", event => {
-  if (event.target.closest("[data-toggle-theme]")) {
-    const next = currentTheme() === "dark" ? "light" : "dark";
-    applyTheme(next, true);
-    announce(next === "dark" ? tr("Koyu tema etkin.", "Dark theme enabled.") : tr("Açık tema etkin.", "Light theme enabled."));
-    return;
-  }
   const toggleConnections = event.target.closest("[data-toggle-connections]");
   if (toggleConnections) {
     state.connectionsOpen = !state.connectionsOpen;
@@ -561,10 +517,16 @@ document.addEventListener("click", event => {
 });
 
 const agents = [
-  ["planner","Planlayıcı","Planner"], ["researcher","Araştırmacı","Researcher"],
-  ["analyst","Analist","Analyst"], ["verifier","Denetçi","Verifier"],
-  ["reporter","Raportör","Reporter"], ["quality_gate","Kalite denetimi","Quality gate"],
+  ["planner","Planlayıcı","Planner","📋"], ["researcher","Araştırmacı","Researcher","🔎"],
+  ["analyst","Analist","Analyst","📊"], ["verifier","Denetçi","Verifier","🔬"],
+  ["reporter","Raportör","Reporter","📝"], ["quality_gate","Kalite denetimi","Quality gate","🛡️"],
 ];
+function agentDuration(ms) {
+  if (!(ms > 0)) return "";
+  if (ms < 1000) return ` · ${ms} ms`;
+  const seconds = new Intl.NumberFormat(locale(), {style:"unit", unit:"second", maximumFractionDigits:1});
+  return " · " + seconds.format(ms / 1000);
+}
 const eventStatus = (status) => ({
   start: tr("Çalışıyor","Running"), finish: tr("Tamamlandı","Complete"), error: tr("Hata","Error"),
   decision: tr("Karar","Decision"), info: tr("Bilgi","Information"),
@@ -594,12 +556,19 @@ function showProgress(job) {
     <div class="card row between"><span>${tr("Model çağrıları","Model calls")}: ${modelCalls} · ${tr("Arama","Searches")}: ${searches} · <span id="elapsed"></span></span>
     ${active && job.run_id ? `<button data-stop="${h(job.run_id)}" ${job.status === "stopping" ? "disabled" : ""}>${job.status === "stopping" ? tr("Durduruluyor…","Stopping…") : tr("Durdur","Stop")}</button>` : ""}</div>
     <div class="split"><section class="card"><h2>${tr("Ajan adımları","Agent steps")}</h2>
-    <ol>${agents.map(([key,t,e]) => {
+    <ol class="agent-steps">${agents.map(([key,t,e,icon]) => {
       const step = events.filter(x => x.node_name === key && x.status !== "info").at(-1);
       // Durdurulan koşumda yarıda kalan adım "Çalışıyor" olarak kalmasın
       const label = !active && step?.status === "start" ? tr("Yarıda kaldı","Interrupted") : eventStatus(step?.status);
-      return `<li><strong>${tr(t,e)}</strong> ${tag(label, step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : "")}
-      ${step ? `<p><small>${h(step.message)} · ${step.duration_ms} ms ${step.summary ? " · " + h(step.summary) : ""}</small></p>` : ""}</li>`;
+      const running = active && step?.status === "start";
+      const tone = step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : running ? "" : "pending";
+      return `<li ${running ? 'aria-current="step"' : ""}>
+        <div class="agent-heading">
+          <strong><span class="agent-icon" aria-hidden="true">${icon}</span>&nbsp;${tr(t,e)}</strong>
+          ${tag(label,tone)}
+        </div>
+        ${step ? `<small>${h(step.message)}${agentDuration(step.duration_ms)}</small>` : ""}
+      </li>`;
     }).join("")}</ol></section>
     <section class="card"><h2>${tr("Canlı günlük","Live log")}</h2><ol class="activity" aria-label="${tr("Araştırma olayları","Research events")}">
     ${events.slice(-40).reverse().map(e => `<li>${h(e.node_label)} · ${h(e.message)} ${e.summary ? " · " + h(reasonLabel(e.summary)) : ""}</li>`).join("")}</ol></section></div>`;
@@ -638,48 +607,47 @@ function pollRun(id, revision) {
   }, 1200);
 }
 
-function pollBackgroundRun(id, job) {
-  setTimeout(async () => {
-    if (state.activeResearch !== job) return;
+// The job belongs to the server. Recover its status even when another view is open.
+async function recoverStream(job) {
+  let lastContact = Date.now();
+  while (Date.now() - lastContact < 360000) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    let result;
     try {
-      const bundle = await api("/api/runs/" + encodeURIComponent(id));
-      if (state.activeResearch !== job) return;
-      if (bundle.job) {
-        job.status = bundle.job.status;
-        job.events = bundle.job.events || job.events;
-        job.message = bundle.job.message;
-        if (viewedRunTab(id) !== null) showProgress(bundle.job);
-        renderBackgroundResearch();
-        if (["running", "stopping"].includes(job.status)) pollBackgroundRun(id, job);
-      } else {
-        job.status = "completed";
-        state.run = bundle;
-        const tab = viewedRunTab(id);
-        if (tab !== null) showRun(bundle, tab);
-        renderBackgroundResearch();
-        void refreshRuns();
-      }
-    } catch (error) {
-      if (state.activeResearch !== job) return;
-      if (state.pollDeadline > Date.now()) pollBackgroundRun(id, job);
-      else {
-        job.status = "failed";
-        job.message = error.message;
-        renderBackgroundResearch();
-      }
+      result = await api("/api/runs/" + encodeURIComponent(job.run_id));
+    } catch {
+      job.reconnecting = true;
+      if (viewedRunTab(job.run_id) !== null) showProgress(job);
+      continue;
     }
-  }, 1200);
+    lastContact = Date.now();
+    if (!result.job) {
+      job.status = "completed";
+      if (viewedRunTab(job.run_id) !== null) showRun(result, viewedRunTab(job.run_id));
+      void refreshRuns();
+      return;
+    }
+    Object.assign(job, result.job, {reconnecting:false});
+    if (viewedRunTab(job.run_id) !== null) showProgress(job);
+    if (!["running", "stopping"].includes(job.status)) return;
+  }
+  job.status = "unknown";
+  if (viewedRunTab(job.run_id) !== null) showError(new Error(tr("Durum alınamadı.", "Status unavailable.")));
 }
 
 async function startResearch(draft) {
-  if (state.launching) return;
+  if (state.launching) {
+    if (state.streaming) location.hash = runLink(state.streaming);
+    return;
+  }
+  const launchRevision = state.revision;
+  const launchRoute = route();
+  const stillLaunchingHere = () => state.revision === launchRevision && route() === launchRoute;
   state.launching = true;
   state.started = Date.now();
-  const launchRoute = route();
-  const launchRevision = state.revision;
-  const job = {question: draft.question, status:"running", events:[]};
-  state.activeResearch = job;
-  renderBackgroundResearch();
+  const job = {question: draft.question, status:"running", events:[], started:state.started};
+  state.activeJob = job;
+  renderBackgroundRun();
   let done = false;
   showProgress(job);
   main.focus({preventScroll:true});
@@ -705,51 +673,48 @@ async function startResearch(draft) {
         if (event.type === "started") {
           job.run_id = event.run_id;
           state.streaming = event.run_id;
-          if (route() === launchRoute && state.revision === launchRevision) {
+          if (stillLaunchingHere()) {
             history.pushState(null, "", runLink(event.run_id));
             state.route = route();
           }
-          renderBackgroundResearch();
+          renderBackgroundRun();
         } else if (event.type === "event") {
           job.events.push(event);
         } else if (event.type === "complete") {
           done = true;
           job.status = "completed";
-          state.run = event.data;
-          const tab = viewedRunTab(job.run_id);
-          if (tab !== null) showRun(event.data, tab);
-          renderBackgroundResearch();
+          if (viewedRunTab(job.run_id) !== null) showRun(event.data, viewedRunTab(job.run_id));
           void refreshRuns();
         } else if (event.type === "cancelled" || event.type === "error") {
           done = true;
           job.status = event.type === "error" ? "failed" : "cancelled";
           job.message = event.message;
           if (viewedRunTab(job.run_id) !== null) showProgress(job);
-          renderBackgroundResearch();
         }
       }
-      if (!done && job.run_id && viewedRunTab(job.run_id) !== null) showProgress(job);
+      if (!done && (job.run_id ? viewedRunTab(job.run_id) !== null : stillLaunchingHere())) showProgress(job);
     }
     if (!done) throw new Error(tr("Akış tamamlanmadan kapandı.", "The stream ended early."));
     await reader.cancel().catch(() => {});
   } catch (error) {
     if (job.run_id) {
-      if (viewedRunTab(job.run_id) !== null) showProgress({...job, reconnecting:true});
-      state.pollDeadline = Date.now() + 360000;
-      pollBackgroundRun(job.run_id, job);
-    } else if (!job.run_id) {
+      await recoverStream(job);
+    } else {
       job.status = "failed";
-      job.message = error.message;
-      renderBackgroundResearch();
-      if (route() === launchRoute && state.revision === launchRevision) {
-        renderHome();
-        const alert = document.querySelector("#form-error");
-        alert.hidden = false;
-        alert.textContent = error.message;
-        document.querySelector("#question")?.focus();
+      if (!stillLaunchingHere()) {
+        announce(error.message);
+        return;
       }
+      state.activeJob = null;
+      renderHome();
+      const alert = document.querySelector("#form-error");
+      alert.hidden = false;
+      alert.textContent = error.message;
+      document.querySelector("#question")?.focus();
     }
   } finally {
+    if (job.run_id && viewedRunTab(job.run_id) !== null) state.activeJob = null;
+    renderBackgroundRun();
     state.streaming = null;
     state.launching = false;
   }
@@ -1052,6 +1017,7 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
   const number = (key,t,e,min,max,step=1) => `<label>${tr(t,e)}
     <input type="number" name="${key}" value="${h(settings[key])}" min="${min}" max="${max}" step="${step}" required></label>`;
   main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><form id="settings-form">
+    <fieldset hidden disabled>
     ${card(tr("Bağlantılar","Connections"),`<div class="grid">${health("llm","EVREN",settings.evren_key_mask)}
     ${health("search","Tavily",settings.tavily_key_mask)}</div>
     <div class="row">${select("llm_provider",tr("Varsayılan LLM sağlayıcısı","Default LLM provider"),[["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]],settings.llm_provider || "evren")}
@@ -1070,15 +1036,12 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     <input id="local-llm-prompt" value="${h(tr("Birebir alıntı doğrulaması halüsinasyonu nasıl azaltır? İki cümlede açıkla.","Briefly explain in two sentences how verbatim quote verification reduces LLM hallucination."))}"></label>
     <button type="button" data-local-llm-test>${tr("Bağımsız çıkarım testi çalıştır","Run independent inference test")}</button>
     <div id="local-llm-test-result" role="status"></div></div>`)}
-    ${card(tr("Akademik kaynaklar ve belge arama (RAG)","Academic sources and document search (RAG)"),`<div class="grid">
+    ${card(tr("Akademik kaynaklar","Academic sources"),`<div class="grid">
     <div><p>${tr("Etkin akademik API'ler","Enabled academic APIs")}: <strong>${h((settings.academic_sources || []).join(", "))}</strong></p>
     <label>${tr("Semantic Scholar API anahtarı (isteğe bağlı)","Semantic Scholar API key (optional)")}
     <input type="password" name="semantic_scholar_api_key" autocomplete="new-password" placeholder="${h(settings.semantic_scholar_key_mask || "")}"></label>
     <small>${tr("Anahtarsız istekler Semantic Scholar tarafından sıkça 429 (oran sınırı) ile reddedilir; arXiv ve Crossref anahtarsız çalışır.","Keyless requests are often rejected by Semantic Scholar with 429 (rate limit); arXiv and Crossref work without a key.")}</small></div>
-    <div><p>${tr("Yerel gömme modeli","Local embedding model")}: <strong>${h(settings.embedding_model || "—")}</strong></p>
-    <p>${tr("PDF boyut sınırı","PDF size limit")}: <strong>${h(settings.max_upload_mb)} MB</strong></p>
-    <p>${tr("Eşzamanlılık","Concurrency")}: ${tr("arama","search")} ${h(settings.concurrency?.search)} · EVREN ${h(settings.concurrency?.evren)} · ${tr("Yerel LLM","Local LLM")} ${h(settings.concurrency?.local_llm)}</p>
-    <small>${tr("Gömme modeli yerel Ollama sunucusunda yoksa sözcüksel (lexical) yedek gömme kullanılır ve bu durum belge kaydında belirtilir.","If the embedding model is unavailable on the local Ollama server, a lexical fallback embedding is used and recorded on the document.")}</small></div></div>`)}
+    <div><p>${tr("Eşzamanlılık","Concurrency")}: ${tr("arama","search")} ${h(settings.concurrency?.search)} · EVREN ${h(settings.concurrency?.evren)} · ${tr("Yerel LLM","Local LLM")} ${h(settings.concurrency?.local_llm)}</p></div></div>`)}
     ${card(tr("Araştırma bütçesi","Research budget"),`<div class="grid">
     ${number("max_model_calls","Model çağrısı","Model calls",1,30)}
     ${number("max_search_calls_fast","Hızlı arama sınırı","Fast search limit",1,20)}
@@ -1091,10 +1054,15 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     <label>${tr("Öncelikli alanlar","Preferred domains")}<input name="preferred_domains" value="${h(settings.preferred_domains.join(", "))}"></label>
     <label>${tr("Engellenen alanlar","Blocked domains")}<input name="excluded_domains" value="${h(settings.excluded_domains.join(", "))}"></label>
     </div><small>${tr("Alan adlarını virgülle ayır.","Separate domain names with commas.")}</small>`)}
+    </fieldset>
     ${card(tr("Varsayılanlar","Defaults"),`<div class="row">
     ${select("default_mode",tr("Mod","Mode"),[["auto",tr("Otomatik","Automatic")],["demo","Demo"],["live",tr("Canlı","Live")]],settings.default_mode)}
     ${select("default_depth",tr("Derinlik","Depth"),[["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]],settings.default_depth)}
-    ${select("default_language",tr("Dil","Language"),[["tr","Türkçe"],["en","English"]],settings.default_language)}</div>`)}
+    ${select("default_language",tr("Dil","Language"),[["tr","Türkçe"],["en","English"]],settings.default_language)}
+    <label>${tr("Tema","Theme")}<select id="theme-choice">
+      <option value="light">${tr("Aydınlık","Light")}</option>
+      <option value="dark" ${document.documentElement.dataset.theme === "dark" ? "selected" : ""}>${tr("Karanlık","Dark")}</option>
+    </select></label></div>`)}
     <p role="status" id="settings-notice"></p><button type="submit" class="primary">${tr("Ayarları kaydet","Save settings")}</button>
     </form>${card(tr("Veri yönetimi","Data management"),`<p>${tr("Veritabanı boyutu","Database size")} ·
     ${new Intl.NumberFormat(locale()).format(settings.database_bytes)} B</p>
@@ -1153,8 +1121,6 @@ document.addEventListener("submit", async event => {
   event.preventDefault();
   const form = event.target;
   const data = Object.fromEntries(new FormData(form).entries());
-  for (const input of form.querySelectorAll('[type="number"]')) data[input.name] = Number(data[input.name]);
-  for (const key of ["preferred_domains","excluded_domains"]) data[key] = data[key].split(/[\s,]+/).filter(Boolean);
   const button = form.querySelector('[type="submit"]');
   button.disabled = true;
   try {
@@ -1256,6 +1222,7 @@ document.addEventListener("click", async event => {
   if (!confirmed) return;
   try {
     await api(all ? "/api/runs" : "/api/runs/"+encodeURIComponent(single.dataset.deleteRun), {method:"DELETE"});
+    if (state.activeJob?.status === "completed" && (all || single.dataset.deleteRun === state.activeJob.run_id)) state.activeJob = null;
     await refreshRuns();
     announce(tr("Silindi.","Deleted."));
     if (single) location.hash = "#/";

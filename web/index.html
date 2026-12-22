@@ -4,21 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f3f5f8">
-  <script>
-    try {
-      const saved = localStorage.getItem("p04_theme");
-      const theme = saved === "dark" || saved === "light"
-        ? saved
-        : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-      document.documentElement.dataset.theme = theme;
-      if (theme === "dark") document.querySelector('meta[name="theme-color"]')?.setAttribute("content", "#0b1120");
-    } catch {}
-  </script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
   <title>Araştırma Asistanı</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/theme.js?v=merge1"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=merge1">
 </head>
 <body>
   <a class="skip" href="#workspace" id="skip-link">İçeriğe geç</a>
@@ -28,7 +19,7 @@
   </div>
   <dialog id="confirmation"></dialog>
   <div id="announcement" class="sr-only" role="status"></div>
-  <script src="/static/app.js" defer></script>
-  <script src="/static/academic.js" defer></script>
+  <script src="/static/app.js?v=merge1" defer></script>
+  <script src="/static/academic.js?v=chat2" defer></script>
 </body>
 </html>

@@ -257,3 +257,47 @@ def test_anitkabir_architecture_uses_relevant_source_context():
             claim, verdict, 1, sources, chunks, research_question="Anıtkabir hakkında bilgi ver tam detaylı",
         )
         assert result.verdict == VerdictStatus.SUPPORTED
+
+
+def test_year_and_measurement_need_joint_support():
+    statement = "Kulenin yüksekliği 1957 yılında 330 metreye çıktı."
+    current = "Kulenin bugünkü yüksekliği 330 metredir."
+    sources, chunks = _make_source_and_chunk(text=statement, source_type=SourceType.NEWS_BLOG_OPINION)
+    other, excerpts = _make_source_and_chunk(
+        sid="S2", cid="E2", url="https://other.org/report", publisher="Other", text=current,
+    )
+    sources.update(other)
+    chunks.update(excerpts)
+    claim = ClaimRecord(claim_id="C1", sq_id="SQ1", statement=statement,
+                        initial_source_id="S1", initial_chunk_id="E1", initial_quote=statement)
+
+    def verify():
+        raw = VerifiedClaimLLM(
+            claim_id="C1", verdict=VerdictStatus.SUPPORTED, rationale="Test",
+            evidence_items=[VerifierEvidenceLLM(source_id=c.source_id, chunk_id=c.chunk_id,
+                                               quote=c.excerpt_text, role=EvidenceRole.SUPPORTING)
+                            for c in chunks.values()],
+        )
+        return enforce_verification_guardrails(claim, raw, 1, sources, chunks)
+
+    result = verify()
+    assert result.verdict == VerdictStatus.INSUFFICIENT
+    assert result.independent_support_count == 1
+    assert result.evidence_items[1].role == EvidenceRole.CONTEXT
+    chunks["E2"].excerpt_text = "1957 yılında yüksekliğin 330 metre olduğu kaydedildi."
+    assert verify().verdict == VerdictStatus.SUPPORTED
+    chunks["E1"].excerpt_text = "Kulenin yüksekliği 1957 yılında değişti."
+    chunks["E2"].excerpt_text = current
+    assert verify().independent_support_count == 0
+    assert verify().verdict == VerdictStatus.INSUFFICIENT
+
+
+def test_past_dimension_is_not_a_current_measurement():
+    from p04_research.verification_rules import _historical_measurement_only
+
+    quote = "312 metre yüksekliğiyle dönemin en yüksek yapısı oldu."
+    chunk = "Kule 1889 yılında tamamlandı. " + quote
+    assert _historical_measurement_only("Kulenin yüksekliği 312 metredir.", quote, chunk)
+    assert not _historical_measurement_only("Kule 1889 yılında 312 metreydi.", quote, chunk)
+    current = "Günümüzde yüksekliği 330 metredir."
+    assert not _historical_measurement_only(current, current, chunk + " " + current)

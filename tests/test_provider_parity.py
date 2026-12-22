@@ -147,6 +147,9 @@ def test_frontend_serves_academic_module_and_pages(tmp_path):
     html = client.get("/").text
     assert "/static/academic.js" in html
     js = client.get("/static/academic.js").text
-    for marker in ("/api/research/plan", "/api/documents/ask", "/comparison", "/labels", "/chat", "/api/evaluations",
-                   "/api/academic/search", "Simülasyon"):
+    for marker in ("/api/research/plan", "/comparison", "/labels", "/chat", "/settings"):
         assert marker in js
+    for marker in ("/documents", "/papers", "/evaluation", "Yüklenen belgeler", "Akademik arama"):
+        assert marker not in js
+    assert client.get("/api/documents").status_code == 404
+    assert client.post("/api/documents/ask", json={}).status_code == 404

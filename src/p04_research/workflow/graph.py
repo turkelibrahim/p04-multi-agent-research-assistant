@@ -54,10 +54,6 @@ def build_agent_providers(config: AppConfig, research_mode: str) -> dict[str, Se
         "academic": AcademicSearchProvider(config),
         "evidence": AcademicSearchProvider(config) if research_mode == "academic" else TavilySearchProvider(config),
     }
-    if config.research_options.document_ids:
-        from p04_research.rag.retrieval import DocumentSearchProvider
-
-        providers["documents"] = DocumentSearchProvider(config, list(config.research_options.document_ids))
     return providers
 
 

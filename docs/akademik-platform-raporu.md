@@ -1,3 +1,5 @@
+> Arşiv raporu. Buradaki özellikler ve test sonuçları önceki sürüme aittir. [Güncel kapsam](../README.md)
+
 # Akademik Araştırma Platformu (v7) — Uygulama, Test ve Kabul Raporu
 
 Tarih: 2026-12-20 · İlk v7 uygulamasının tarihsel kabul raporu. Sonraki API ve rapor iyileştirmeleri için README ve yeni kanıt derlemesine bakın.

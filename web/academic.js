@@ -1,22 +1,18 @@
 "use strict";
-// Akademik platform sayfaları: plan onayı (HITL), yüklenen belgeler (RAG), akademik arama,
-// makale karşılaştırma, doğrulama, çelişki/boşluk analizi, takip sohbeti ve değerlendirme paneli.
 // app.js içindeki yardımcıları (h, tr, api, card, tag, select, citation, route, runLink, main, state) kullanır.
 
 const JSON_HEADERS = {"Content-Type": "application/json"};
 const AGENT_NAMES = {
   web: ["Web", "Web"], academic: ["Akademik", "Academic"], technical: ["Teknik", "Technical"],
-  evidence: ["Kanıt", "Evidence"], documents: ["Belgeler", "Documents"],
+  evidence: ["Kanıt", "Evidence"],
 };
 const agentName = key => AGENT_NAMES[key] ? tr(...AGENT_NAMES[key]) : key;
 const providerOptions = () => [["evren", tr("EVREN (Uzak API)", "EVREN (Remote API)")], ["local_llm", tr("Okul LLM (OpenAI uyumlu)", "School LLM (OpenAI compatible)")]];
-const pct = value => value == null ? "—" : Math.round(value * 100) + "%";
 const postJson = (path, body) => api(path, {method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body)});
 
 // ---------- Gezinme ----------
 function mainNav() {
-  const items = [["/", "Yeni araştırma", "New research"], ["/documents", "Yüklenen belgeler", "Uploaded documents"],
-    ["/papers", "Akademik arama", "Academic search"], ["/evaluation", "Değerlendirme", "Evaluation"], ["/settings", "Ayarlar", "Settings"]];
+  const items = [["/", "Yeni araştırma", "New research"], ["/settings", "Ayarlar", "Settings"]];
   return `<nav class="main-nav" aria-label="${tr("Ana gezinme", "Main navigation")}">${items.map(([path, t, e]) =>
     `<a href="#${path}" data-nav="${path}">${tr(t, e)}</a>`).join("")}</nav>`;
 }
@@ -33,24 +29,8 @@ setTimeout(updateNav, 0);
 function routeExtra(here, revision) {
   const path = here.split("?")[0];
   setTimeout(updateNav, 0);
-  if (path === "/documents") { void renderDocumentsPage(revision); return true; }
-  if (path === "/papers") { renderPapersPage(); return true; }
-  if (path === "/evaluation") { void renderEvaluationPage(revision); return true; }
   if (path === "/plan") { renderPlanPage(); return true; }
   return false;
-}
-
-// ---------- Ana sayfa: belge seçimi ----------
-async function fillDocPicker() {
-  try { state.documents = (await api("/api/documents")).documents; } catch { return; }
-  const box = document.querySelector("#doc-picker");
-  if (!box) return;
-  const selected = state.draft.options?.document_ids || [];
-  const docs = state.documents || [];
-  box.innerHTML = docs.length ? `<fieldset class="agent-pick"><legend>${tr("Araştırmaya dahil edilecek yüklü belgeler", "Uploaded documents to include")}</legend>
-    ${docs.map(d => `<label class="check"><input type="checkbox" name="document_ids" value="${h(d.document_id)}" ${selected.includes(d.document_id) ? "checked" : ""}>
-    ${h(d.title || d.filename)} <small>(${d.page_count} ${tr("sayfa", "pages")})</small></label>`).join("")}</fieldset>`
-    : `<p><small>${tr("Yüklü belge yok.", "No uploaded documents.")} <a href="#/documents">${tr("PDF yükle", "Upload PDFs")}</a></small></p>`;
 }
 
 // ---------- HITL: araştırma planı ----------
@@ -192,45 +172,6 @@ document.addEventListener("submit", event => {
   void startResearch({...pd.payload, approved_plan: approved});
 });
 
-// ---------- Yüklenen belgeler (PDF + RAG) ----------
-async function renderDocumentsPage(revision) {
-  document.title = tr("Yüklenen belgeler", "Uploaded documents") + " · " + name();
-  main.innerHTML = `<h1>${tr("Yüklenen belgeler", "Uploaded documents")}</h1><p role="status">${tr("Yükleniyor…", "Loading…")}</p>`;
-  let data;
-  try { data = await api("/api/documents"); } catch (error) { if (revision === state.revision) showError(error); return; }
-  if (revision !== state.revision) return;
-  state.documents = data.documents;
-  const docs = data.documents;
-  const rows = docs.map(d => `<tr><td><strong>${h(d.title || d.filename)}</strong><small>${h(d.filename)}</small></td>
-    <td>${d.text_pages}/${d.page_count}${d.empty_pages?.length ? `<br><small>${tr("Metinsiz sayfalar", "Pages without text")}: ${h(d.empty_pages.slice(0, 12).join(", "))}${d.empty_pages.length > 12 ? "…" : ""}</small>` : ""}</td>
-    <td>${d.chunk_count}${ocrBadge(d)}</td>
-    <td>${tag(d.embedding_kind === "semantic" ? tr("Anlamsal", "Semantic") : tr("Sözcüksel (yedek)", "Lexical (fallback)"), d.embedding_kind === "semantic" ? "good" : "warn")}<small>${h(d.embedding_model)}</small></td>
-    <td>${(d.warnings || []).map(w => `<small>${h(w)}</small>`).join("") || "—"}</td>
-    <td class="row"><button type="button" data-doc-page="${h(d.document_id)}:1">${tr("Sayfaları gör", "View pages")}</button>
-      <button type="button" data-doc-delete="${h(d.document_id)}">${tr("Sil", "Delete")}</button></td></tr>`).join("");
-  main.innerHTML = `<h1>${tr("Yüklenen belgeler", "Uploaded documents")}</h1>
-    ${card(tr("PDF yükle", "Upload PDFs"), `<form id="doc-upload" class="row">
-      <label>${tr("PDF dosyaları (en fazla 10)", "PDF files (up to 10)")}<input type="file" name="files" accept="application/pdf,.pdf" multiple required></label>
-      <label class="check"><input type="checkbox" name="ocr" value="1" ${data.ocr?.available ? "" : "disabled"}>${tr("OCR uygula (taranmış sayfalar)", "Apply OCR (scanned pages)")}</label>
-      <button class="primary">${tr("Yükle ve dizinle", "Upload and index")}</button></form>
-      <small>${tr(`Dosya başına en fazla ${data.max_upload_mb} MB. Metin katmanı olan sayfalar doğrudan okunur. Gömme modeli: ${data.embedding_model} (yerel).`,
-        `Up to ${data.max_upload_mb} MB per file. Pages with a text layer are read directly. Embedding model: ${data.embedding_model} (local).`)}</small>
-      ${data.ocr?.available
-        ? `<p class="warn alert">${tr(`OCR isteğe bağlıdır ve yalnızca metin katmanı olmayan sayfalara (en fazla ${data.ocr.max_pages} sayfa) yerel olarak uygulanır (${h(data.ocr.engine)}). OCR metni hata içerebilir: rakamlar, tablolar ve el yazısı yanlış okunabilir; varsayılan OCR modeli Türkçe karakterleri (ç, ğ, ı, İ, ö, ş, ü) çoğunlukla ASCII karşılıklarına (c, g, i, o, s, u) çevirir. Belge araması bu farkı tolere eder, ancak alıntılar özgün yazımdan farklı görünebilir. OCR ile okunan sayfalar ve güven puanları işaretlenir; kritik değerleri özgün belgeden doğrulayın.`,
-            `OCR is optional and runs locally (${h(data.ocr.engine)}) only on pages without a text layer (up to ${data.ocr.max_pages} pages). OCR text may contain errors: numbers, tables and handwriting can be misread, and the default OCR model usually writes Turkish letters (ç, ğ, ı, İ, ö, ş, ü) as ASCII (c, g, i, o, s, u). Document search tolerates this, but quotes may differ from the original spelling. OCR pages and confidence scores are marked; verify critical values against the original document.`)}</p>`
-        : `<p class="muted"><small>${tr(`Yerel OCR kullanılamıyor (${h(data.ocr?.reason || "")}); taranmış sayfalar "metinsiz" olarak raporlanır.`, `Local OCR is unavailable (${h(data.ocr?.reason || "")}); scanned pages are reported as "without text".`)}</small></p>`}
-      <div id="upload-result" role="status"></div>`)}
-    ${card(tr("Belgeler", "Documents"), docs.length ? `<div class="table-wrap"><table><thead><tr>
-      ${[["Belge", "Document"], ["Metinli sayfa", "Text pages"], ["Parça", "Chunks"], ["Gömme", "Embedding"], ["Uyarılar", "Warnings"], ["İşlem", "Actions"]].map(([t, e]) => `<th scope="col">${tr(t, e)}</th>`).join("")}
-      </tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="muted">${tr("Henüz belge yüklenmedi.", "No documents uploaded yet.")}</p>`)}
-    ${docs.length ? card(tr("Belgelere soru sor", "Ask the documents"), `<form id="doc-ask">
-      <fieldset class="agent-pick"><legend>${tr("Belgeler", "Documents")}</legend>${docs.map(d => `<label class="check"><input type="checkbox" name="document_ids" value="${h(d.document_id)}" checked>${h(d.title || d.filename)}</label>`).join("")}</fieldset>
-      <label>${tr("Soru", "Question")}<input name="question" minlength="3" maxlength="1000" required></label>
-      <div class="row">${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), providerOptions(), state.draft.llm_provider || "evren")}
-      <button class="primary">${tr("Sor", "Ask")}</button></div></form><div id="doc-answer" aria-live="polite"></div>`) : ""}
-    <section class="card" id="doc-viewer" hidden></section>`;
-}
-
 function statusTag(status) {
   const names = {
     grounded: ["Kaynaklarla doğrulandı", "Grounded in sources", "good"], partially_grounded: ["Kısmen doğrulandı", "Partially grounded", "warn"],
@@ -245,7 +186,6 @@ function answerHtml(result, bundle = null) {
   const cites = (result.citations || []).map(c => {
     const links = [];
     if (c.source_id && bundle) links.push(citation(bundle, c.source_id));
-    if (c.document_id && c.page_number) links.push(`<button type="button" data-doc-page="${h(c.document_id)}:${h(c.page_number)}">${tr("Sayfa", "Page")} ${h(c.page_number)}</button>`);
     if (c.url && !String(c.url).startsWith("doc://")) links.push(`<a href="${h(c.url)}" target="_blank" rel="noopener noreferrer">${tr("Kaynak", "Source")}</a>`);
     if (c.doi) links.push(`<a href="https://doi.org/${h(c.doi)}" target="_blank" rel="noopener noreferrer">DOI</a>`);
     return `<li><strong>${h(c.label || c.ref)}</strong> ${c.verified ? tag(tr("Birebir alıntı doğrulandı", "Verbatim quote verified"), "good") : tag(tr("Doğrulanmadı", "Not verified"), "warn")} ${c.ocr ? tag(tr(`OCR metni (güven %${Math.round(100 * (c.ocr_confidence || 0))})`, `OCR text (confidence ${Math.round(100 * (c.ocr_confidence || 0))}%)`), "warn") : ""} ${links.join(" ")}
@@ -260,171 +200,6 @@ function answerHtml(result, bundle = null) {
     ${cites ? `<h3>${tr("Kanıtlar", "Evidence")}</h3><ul class="evidence-list">${cites}</ul>` : ""}
     ${warnings ? `<ul class="muted">${warnings}</ul>` : ""}`;
 }
-
-document.addEventListener("submit", async event => {
-  if (event.target.id === "doc-upload") {
-    event.preventDefault();
-    const form = event.target;
-    const out = document.querySelector("#upload-result");
-    const files = form.querySelector('[name="files"]').files;
-    if (!files.length) return;
-    const body = new FormData();
-    for (const file of files) body.append("files", file);
-    body.append("ocr", form.querySelector('[name="ocr"]')?.checked ? "1" : "0");
-    const button = form.querySelector("button");
-    button.disabled = true;
-    out.innerHTML = `<p>${tr("Yükleniyor ve dizinleniyor…", "Uploading and indexing…")}</p>`;
-    try {
-      const result = await api("/api/documents", {method: "POST", body});
-      out.innerHTML = `<ul>${result.documents.map(d => d.error
-        ? `<li class="bad">${h(d.filename)} · ${h(d.message)}</li>`
-        : `<li class="good">${h(d.filename)} · ${d.created ? tr("eklendi", "added") : tr("zaten yüklü (aynı içerik)", "already uploaded (same content)")} · ${d.chunk_count} ${tr("parça", "chunks")}</li>`).join("")}</ul>`;
-      const message = out.innerHTML;
-      await renderDocumentsPage(state.revision);
-      const target = document.querySelector("#upload-result");
-      if (target) target.innerHTML = message;
-    } catch (error) {
-      out.innerHTML = `<p class="bad alert">${h(error.message)}</p>`;
-      button.disabled = false;
-    }
-  }
-  if (event.target.id === "doc-ask") {
-    event.preventDefault();
-    const form = event.target;
-    const data = new FormData(form);
-    const out = document.querySelector("#doc-answer");
-    const ids = data.getAll("document_ids");
-    if (!ids.length) { out.innerHTML = `<p class="bad">${tr("En az bir belge seçin.", "Select at least one document.")}</p>`; return; }
-    const button = form.querySelector(".primary");
-    button.disabled = true;
-    out.innerHTML = `<p>${tr("Belgeler aranıyor ve yanıt doğrulanıyor…", "Searching documents and verifying the answer…")}</p>`;
-    try {
-      const result = await postJson("/api/documents/ask", {question: String(data.get("question")).trim(), document_ids: ids,
-        language: state.draft.language, llm_provider: data.get("llm_provider")});
-      out.innerHTML = answerHtml(result);
-    } catch (error) { out.innerHTML = `<p class="bad alert">${h(error.message)}</p>`; }
-    finally { button.disabled = false; }
-  }
-});
-
-document.addEventListener("click", async event => {
-  const pageButton = event.target.closest("[data-doc-page]");
-  const del = event.target.closest("[data-doc-delete]");
-  if (pageButton) {
-    const [id, page] = pageButton.dataset.docPage.split(":");
-    await showDocPage(id, Number(page));
-  }
-  if (del) {
-    const ok = await confirmAction(tr("Belge silinsin mi?", "Delete this document?"),
-      tr("Belge ve tüm metin parçaları silinir. Önceki araştırma raporları etkilenmez.", "The document and all its text chunks are deleted. Earlier research reports are not affected."));
-    if (!ok) return;
-    try {
-      await api("/api/documents/" + encodeURIComponent(del.dataset.docDelete), {method: "DELETE"});
-      announce(tr("Belge silindi.", "Document deleted."));
-      await renderDocumentsPage(state.revision);
-    } catch (error) { announce(error.message); }
-  }
-});
-
-function ocrBadge(d) {
-  const pages = Object.keys(d.ocr?.pages || {});
-  if (!pages.length) return "";
-  const low = d.ocr.low_confidence_pages || [];
-  return `<br>${tag(tr(`OCR: ${pages.length} sayfa`, `OCR: ${pages.length} pages`), low.length ? "bad" : "warn")}<small>${tr("Ort. güven", "Mean confidence")} %${Math.round(100 * (d.ocr.mean_confidence || 0))}${low.length ? " · " + tr("düşük", "low") + ": " + h(low.slice(0, 8).join(", ")) : ""}</small>`;
-}
-
-async function showDocPage(id, page) {
-  let viewer = document.querySelector("#doc-viewer");
-  if (!viewer) {
-    viewer = document.createElement("section");
-    viewer.className = "card";
-    viewer.id = "doc-viewer";
-    main.append(viewer);
-  }
-  viewer.hidden = false;
-  viewer.innerHTML = `<p>${tr("Sayfa yükleniyor…", "Loading page…")}</p>`;
-  try {
-    const data = await api(`/api/documents/${encodeURIComponent(id)}/pages/${page}`);
-    const total = data.document.page_count;
-    const flags = data.chunks.flatMap(c => c.injection_flags || []);
-    viewer.innerHTML = `<h2 tabindex="-1">${h(data.document.title || data.document.filename)} · ${tr("Sayfa", "Page")} ${page}/${total}</h2>
-      <div class="row"><button type="button" data-doc-page="${h(id)}:${page - 1}" ${page <= 1 ? "disabled" : ""}>${tr("Önceki", "Previous")}</button>
-      <button type="button" data-doc-page="${h(id)}:${page + 1}" ${page >= total ? "disabled" : ""}>${tr("Sonraki", "Next")}</button></div>
-      ${flags.length ? `<p class="warn alert">${tr("Bu sayfada talimat enjeksiyonu kalıbı bulundu; içerik modele gönderilmeden önce temizlenir.", "An instruction-injection pattern was found on this page; it is sanitized before reaching the model.")}</p>` : ""}
-      ${data.ocr ? `<p class="warn alert">${tr(`Bu sayfanın metni OCR ile elde edildi (güven %${Math.round(100 * (data.ocr_confidence || 0))}). Yanlış okunmuş karakterler veya rakamlar olabilir.`, `This page's text was obtained by OCR (confidence ${Math.round(100 * (data.ocr_confidence || 0))}%). It may contain misread characters or numbers.`)}</p>` : ""}
-      ${data.readable ? `<blockquote class="stored-text">${data.chunks.map(c => h(c.text)).join("\n\n")}</blockquote>`
-        : `<p class="warn alert">${tr("Bu sayfada çıkarılabilir metin yok (taranmış görüntü olabilir; yüklemede OCR seçilebilir). İçerik uydurulmaz.", "No extractable text on this page (it may be a scanned image; OCR can be selected at upload). No content is invented.")}</p>`}`;
-    viewer.querySelector("h2").focus();
-  } catch (error) { viewer.innerHTML = `<p class="bad alert">${h(error.message)}</p>`; }
-}
-
-// ---------- Akademik arama ----------
-function renderPapersPage() {
-  document.title = tr("Akademik arama", "Academic search") + " · " + name();
-  main.innerHTML = `<h1>${tr("Akademik makale arama", "Academic paper search")}</h1>
-    ${card(tr("Ara", "Search"), `<form id="paper-search" class="grid">
-      <label>${tr("Sorgu", "Query")}<input name="q" minlength="3" maxlength="300" required></label>
-      <label>${tr("Yıl (başlangıç)", "Year (from)")}<input type="number" name="year_from" min="1800" max="2100"></label>
-      <label>${tr("Yıl (bitiş)", "Year (to)")}<input type="number" name="year_to" min="1800" max="2100"></label>
-      <label>${tr("Sonuç sayısı", "Results")}<input type="number" name="limit" min="1" max="20" value="8"></label>
-      <div><button class="primary">${tr("Ara", "Search")}</button></div></form>
-      <small>${tr("Kaynaklar: arXiv, Semantic Scholar, Crossref. Sonuçlar DOI ve normalize başlığa göre tekilleştirilir. Üst veri yalnızca API yanıtlarından alınır.", "Sources: arXiv, Semantic Scholar, Crossref. Results are deduplicated by DOI and normalized title. Metadata comes only from API responses.")}</small>`)}
-    <div id="paper-results" aria-live="polite"></div>
-    ${card(tr("DOI doğrula", "Verify a DOI"), `<form id="doi-check" class="row"><label>DOI<input name="doi" maxlength="200" placeholder="10.1000/xyz123" required></label>
-      <button>${tr("Doğrula", "Verify")}</button></form><div id="doi-result" role="status"></div>`)}`;
-}
-
-function paperCard(p) {
-  const authors = (p.authors || []).slice(0, 4).join(", ") + ((p.authors || []).length > 4 ? " et al." : "");
-  const scope = {abstract_only: ["Yalnızca özet", "Abstract only", "warn"], full_text: ["Tam metin", "Full text", "good"],
-    metadata_only: ["Yalnızca üst veri", "Metadata only", "bad"], page_text: ["Belge sayfası", "Document page", "good"]}[p.content_scope];
-  return `<article class="paper"><h3>${p.url ? `<a href="${h(p.url)}" target="_blank" rel="noopener noreferrer">${h(p.title)}</a>` : h(p.title)}</h3>
-    <p class="muted">${h(authors || tr("Yazar bilgisi yok", "No author data"))} · ${h(p.year ?? tr("yıl yok", "no year"))}${p.venue ? " · " + h(p.venue) : ""}</p>
-    <div class="row">${scope ? tag(tr(scope[0], scope[1]), scope[2]) : ""}${(p.found_in || []).map(s => tag(s)).join("")}
-      ${p.citation_count != null ? tag(tr("Atıf", "Citations") + ": " + p.citation_count) : ""}
-      ${p.doi ? `<a href="https://doi.org/${h(p.doi)}" target="_blank" rel="noopener noreferrer">doi:${h(p.doi)}</a>
-        <button type="button" data-add-doi="${h(p.doi)}">${tr("Sonraki araştırmaya ekle", "Add to next research")}</button>` : `<small>${tr("DOI yok", "No DOI")}</small>`}</div>
-    ${p.abstract ? `<details><summary>${tr("Özet", "Abstract")}</summary><p>${h(p.abstract)}</p></details>` : ""}</article>`;
-}
-
-document.addEventListener("submit", async event => {
-  if (event.target.id === "paper-search") {
-    event.preventDefault();
-    const data = new FormData(event.target);
-    const params = new URLSearchParams({q: String(data.get("q")).trim(), limit: data.get("limit") || "8"});
-    for (const key of ["year_from", "year_to"]) if (data.get(key)) params.set(key, data.get(key));
-    const out = document.querySelector("#paper-results");
-    out.innerHTML = `<p class="card">${tr("Akademik API'ler sorgulanıyor…", "Querying academic APIs…")}</p>`;
-    try {
-      const res = await api("/api/academic/search?" + params);
-      out.innerHTML = card(tr(`${res.papers.length} makale`, `${res.papers.length} papers`),
-        `${(res.warnings || []).map(w => `<p class="warn alert">${h(w)}</p>`).join("")}
-        ${res.papers.map(paperCard).join("") || `<p class="muted">${tr("Sonuç yok.", "No results.")}</p>`}`);
-    } catch (error) { out.innerHTML = `<p class="bad alert">${h(error.message)}</p>`; }
-  }
-  if (event.target.id === "doi-check") {
-    event.preventDefault();
-    const doi = String(new FormData(event.target).get("doi")).trim();
-    const out = document.querySelector("#doi-result");
-    out.textContent = tr("Doğrulanıyor…", "Verifying…");
-    try {
-      const res = await api("/api/academic/doi/" + doi.split("/").map(encodeURIComponent).join("/"));
-      out.innerHTML = !res.syntax_valid ? `<p class="bad alert">${tr("Geçersiz DOI biçimi.", "Invalid DOI syntax.")}</p>`
-        : res.resolved === null ? `<p class="warn alert">${tr("DOI biçimi geçerli; çözümleme yapılamadı", "DOI syntax valid; could not resolve")}: ${h(res.error)}</p>`
-          : res.resolved ? `<p class="good alert">${tr("DOI Crossref'te bulundu.", "DOI found in Crossref.")}</p>${paperCard(res.metadata)}`
-            : `<p class="bad alert">${tr("DOI biçimi geçerli ama Crossref'te kayıt bulunamadı.", "DOI syntax is valid but no Crossref record was found.")}</p>`;
-    } catch (error) { out.textContent = error.message; }
-  }
-});
-
-document.addEventListener("click", event => {
-  const add = event.target.closest("[data-add-doi]");
-  if (!add) return;
-  const options = state.draft.options ||= {};
-  options.included_dois = [...new Set([...(options.included_dois || []), add.dataset.addDoi])].slice(0, 30);
-  add.disabled = true;
-  announce(tr("DOI sonraki araştırmanın gelişmiş seçeneklerine eklendi.", "DOI added to the next research's advanced options."));
-});
 
 // ---------- Rapor sekmeleri ----------
 function renderExtraTab(tab, bundle, panel) {
@@ -458,7 +233,7 @@ async function renderPapersTab(bundle, panel) {
       <td>${a.doi ? `<a href="https://doi.org/${h(a.doi)}" target="_blank" rel="noopener noreferrer">${h(a.doi)}</a>` : "—"}</td>
       <td>${h(a.content_scope || s.retrieval_method)}${a.page_number ? ` · ${tr("s.", "p.")} ${a.page_number}` : ""}</td><td>${h(s.found_by_agent ? agentName(s.found_by_agent) : "—")}</td>
       <td>${s.exclusion_reason ? tag(reasonLabel(s.exclusion_reason), "bad") : tag(tr("Kabul", "Accepted"), "good")}</td></tr>`;
-    }).join("")}</tbody></table></div>` : `<p class="muted">${tr("Bu araştırmada akademik makale veya yüklü belge kaynağı yok. Akademik ya da hibrit kapsamla canlı araştırma başlatın.", "This research has no academic papers or uploaded-document sources. Start a live research with academic or hybrid scope.")}</p>`;
+    }).join("")}</tbody></table></div>` : `<p class="muted">${tr("Bu araştırmada akademik makale kaynağı yok. Akademik ya da hibrit kapsamla canlı araştırma başlatın.", "This research has no academic papers. Start a live research with academic or hybrid scope.")}</p>`;
   panel.innerHTML = card(tr("Akademik kaynaklar", "Academic sources"), list) + `<section class="card" id="comparison-box"><h2>${tr("Makale karşılaştırması", "Paper comparison")}</h2><p role="status">${tr("Yükleniyor…", "Loading…")}</p></section>`;
   if (!papers.length) { document.querySelector("#comparison-box").remove(); return; }
   await loadComparison(id, "");
@@ -494,7 +269,7 @@ async function loadComparison(id, query) {
       <label>${tr("Ara", "Search")}<input type="search" name="q" value="${h(params.get("q") || "")}"></label>
       <label>${tr("Yıl (başlangıç)", "Year (from)")}<input type="number" name="year_from" value="${h(params.get("year_from") || "")}"></label>
       <label>${tr("Yıl (bitiş)", "Year (to)")}<input type="number" name="year_to" value="${h(params.get("year_to") || "")}"></label>
-      ${select("category", tr("Tür", "Type"), [["", tr("Tümü", "All")], ["academic", tr("Akademik", "Academic")], ["uploaded_document", tr("Yüklü belge", "Uploaded document")]], params.get("category") || "")}
+      ${select("category", tr("Tür", "Type"), [["", tr("Tümü", "All")], ["academic", tr("Akademik", "Academic")]], params.get("category") || "")}
       <button>${tr("Filtrele", "Filter")}</button>
       <a class="button" href="${exportBase}format=csv&${h(query)}">CSV</a><a class="button" href="${exportBase}format=json&${h(query)}">JSON</a></form>
     <div class="table-wrap"><table class="comparison"><thead><tr><th scope="col">${h(labels.title || "Title")}</th><th scope="col">${h(labels.year || "Year")}</th><th scope="col">${h(labels.authors || "Authors")}</th>
@@ -525,7 +300,7 @@ document.addEventListener("submit", async event => {
     const id = state.run.metadata.run_id;
     try {
       await postJson(`/api/runs/${encodeURIComponent(id)}/comparison`, {llm_provider: data.get("llm_provider"), use_llm: data.get("use_llm") === "on"});
-      await loadComparison(id, "");
+      if (event.target.isConnected) await loadComparison(id, "");
     } catch (error) {
       button.disabled = false;
       event.target.insertAdjacentHTML("afterend", `<p class="bad alert">${h(error.message)}</p>`);
@@ -624,31 +399,41 @@ document.addEventListener("submit", async event => {
   if (event.target.id !== "chat-form") return;
   event.preventDefault();
   const form = event.target;
+  const bundle = state.run;
+  const panel = form.closest("#report-panel");
   const data = new FormData(form);
   const message = String(data.get("message")).trim();
   if (message.length < 2) return;
   const button = form.querySelector(".primary");
   button.disabled = true;
-  const log = document.querySelector("#chat-log");
-  log.querySelector(".muted")?.remove();
-  log.insertAdjacentHTML("beforeend", chatMessage({role: "user", content: message}, state.run) + `<li class="muted" id="chat-wait">${tr("Yanıt hazırlanıyor…", "Preparing answer…")}</li>`);
+  const log = panel.querySelector("#chat-log");
+  log.querySelector(":scope > li.muted")?.remove();
+  log.insertAdjacentHTML("beforeend", chatMessage({role: "user", content: message}, bundle) + `<li class="muted" id="chat-wait">${tr("Yanıt hazırlanıyor…", "Preparing answer…")}</li>`);
   try {
-    await postJson(`/api/runs/${encodeURIComponent(state.run.metadata.run_id)}/chat`, {message, llm_provider: data.get("llm_provider"), allow_research: data.get("allow_research") === "on"});
-    await renderChatTab(state.run, document.querySelector("#report-panel"));
-    document.querySelector("#chat-form textarea")?.focus();
+    await postJson(`/api/runs/${encodeURIComponent(bundle.metadata.run_id)}/chat`, {message, llm_provider: data.get("llm_provider"), allow_research: data.get("allow_research") === "on"});
+    if (!form.isConnected) return;
+    await renderChatTab(bundle, panel);
+    if (panel.isConnected) panel.querySelector("#chat-form textarea")?.focus();
   } catch (error) {
-    document.querySelector("#chat-wait")?.remove();
+    log.querySelector("#chat-wait")?.remove();
     log.insertAdjacentHTML("beforeend", `<li class="bad alert">${h(error.message)}</li>`);
     button.disabled = false;
   }
 });
 
 document.addEventListener("click", async event => {
-  if (!event.target.closest("[data-chat-clear]")) return;
+  const clear = event.target.closest("[data-chat-clear]");
+  if (!clear) return;
+  const bundle = state.run;
+  const panel = clear.closest("#report-panel");
   const ok = await confirmAction(tr("Sohbet geçmişi silinsin mi?", "Clear chat history?"), tr("Bu araştırmanın sohbet mesajları silinir; rapor etkilenmez.", "This research's chat messages are deleted; the report is not affected."));
-  if (!ok) return;
-  await api(`/api/runs/${encodeURIComponent(state.run.metadata.run_id)}/chat`, {method: "DELETE"});
-  await renderChatTab(state.run, document.querySelector("#report-panel"));
+  if (!ok || !clear.isConnected) return;
+  try {
+    await api(`/api/runs/${encodeURIComponent(bundle.metadata.run_id)}/chat`, {method: "DELETE"});
+    if (clear.isConnected) await renderChatTab(bundle, panel);
+  } catch (error) {
+    if (clear.isConnected) announce(error.message);
+  }
 });
 
 // Kaynak hariç tutarak yeniden çalıştırma (HITL kaynak seçimi)
@@ -658,148 +443,4 @@ document.addEventListener("click", event => {
   const urls = [...document.querySelectorAll("[data-exclude-url]:checked")].map(x => x.value);
   if (!urls.length) { announce(tr("Hariç tutulacak kaynak seçin.", "Select sources to exclude.")); return; }
   launchChild(state.run.metadata.question, false, true, {excluded_urls: urls.slice(0, 100)});
-});
-
-// ---------- Değerlendirme paneli ----------
-let evalTimer;
-const METRIC_ROWS = [
-  ["factual_accuracy_rate", "factual_accuracy", "Olgusal doğruluk", "Factual accuracy", true],
-  ["citation_accuracy_rate", "citation_accuracy", "Atıf doğruluğu", "Citation accuracy", true],
-  ["evidence_coverage_rate", "evidence_coverage", "Kanıt kapsamı", "Evidence coverage", true],
-  ["sub_question_coverage_rate", "research_completeness", "Araştırma bütünlüğü", "Research completeness", true],
-  ["report_quality_mean", "report_quality", "Rapor kalitesi", "Report quality", true],
-  ["unsupported_claim_rate", "unsupported_claim_rate", "Desteksiz iddia oranı", "Unsupported claim rate", false],
-  ["hallucination_rate", "hallucination_rate", "Halüsinasyon oranı", "Hallucination rate", false],
-];
-const COUNT_ROWS = [
-  ["mean_duration_ms", "Ort. süre (ms)", "Mean duration (ms)"], ["total_tokens_reported", "Token", "Tokens"],
-  ["total_model_calls", "LLM çağrısı", "LLM calls"], ["total_search_calls", "Arama çağrısı", "Search calls"],
-  ["completed_cases", "Tamamlanan vaka", "Completed cases"], ["asserted_claims", "Sunulan iddia", "Asserted claims"],
-];
-
-function evalChart(single, multi) {
-  const rows = METRIC_ROWS.map(([, key, t, e]) => [tr(t, e), single.numeric?.[key], multi.numeric?.[key]]);
-  const rowH = 50, left = 200, width = 620, barW = width - left - 60;
-  const height = rows.length * rowH + 40;
-  const colors = ["#257de0", "#f47230"];
-  const bar = (v, y, i, label) => v == null
-    ? `<text x="${left + 4}" y="${y + 12}" class="chart-na">${tr("ölçülemedi", "not measured")}</text>`
-    : `<g><title>${h(label)}: ${pct(v)}</title><rect x="${left}" y="${y}" width="${Math.max(2, v * barW)}" height="16" rx="4" fill="${colors[i]}"></rect>
-       <text x="${left + Math.max(2, v * barW) + 6}" y="${y + 13}" class="chart-value">${pct(v)}</text></g>`;
-  return `<figure class="chart"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${tr("Tek ajan ve çok ajan metrik karşılaştırması", "Single vs multi-agent metric comparison")}">
-    <line x1="${left}" y1="0" x2="${left}" y2="${height - 30}" class="chart-axis"></line>
-    ${rows.map(([label, a, b], i) => {
-      const y = i * rowH + 6;
-      return `<text x="${left - 8}" y="${y + 22}" text-anchor="end" class="chart-label">${h(label)}</text>
-        ${bar(a, y, 0, tr("Tek ajan", "Single agent") + " · " + label)}${bar(b, y + 19, 1, tr("Çok ajan", "Multi-agent") + " · " + label)}`;
-    }).join("")}
-    </svg><figcaption class="row"><span><span class="swatch" style="background:${colors[0]}"></span>${tr("Tek ajan", "Single agent")}</span>
-    <span><span class="swatch" style="background:${colors[1]}"></span>${tr("Çok ajan", "Multi-agent")}</span>
-    <small>${tr("Oranlar 0–100%. Desteksiz iddia ve halüsinasyon oranlarında düşük değer daha iyidir.", "Rates 0–100%. Lower is better for unsupported claim and hallucination rates.")}</small></figcaption></figure>`;
-}
-
-function evalResultCard(result) {
-  const s = result.summary.single_agent, m = result.summary.multi_agent, c = result.summary.conditions || {};
-  const kind = result.is_simulated ? tag(tr("Simülasyon — çevrimdışı, betikli tek ajan + deterministik çok ajan, sabit kaynaklar", "Simulation — offline, scripted single agent + deterministic multi-agent, fixed sources"), "warn")
-    : tag(tr("Canlı model çalıştırması", "Live model run"), "good");
-  const table = `<div class="table-wrap"><table><thead><tr><th scope="col">${tr("Metrik", "Metric")}</th><th scope="col">${tr("Tek ajan", "Single agent")}</th><th scope="col">${tr("Çok ajan", "Multi-agent")}</th></tr></thead><tbody>
-    ${METRIC_ROWS.map(([key, , t, e]) => `<tr><th scope="row">${tr(t, e)}</th><td>${h(s[key])}</td><td>${h(m[key])}</td></tr>`).join("")}
-    ${COUNT_ROWS.map(([key, t, e]) => `<tr><th scope="row">${tr(t, e)}</th><td>${h(s[key] ?? "—")}</td><td>${h(m[key] ?? "—")}</td></tr>`).join("")}</tbody></table></div>`;
-  const refRows = [
-    ["factual_precision", "Olgusal kesinlik (sunulan iddialar)", "Factual precision (asserted claims)"],
-    ["fact_recall", "Referans olgu kapsamı", "Reference fact recall"],
-    ["trap_rate", "Tuzak (yanlış) iddia oranı", "Trap (false) claim rate"],
-    ["conflict_flag_rate", "Çelişki işaretleme", "Conflict flagged"],
-    ["conflict_values_rate", "Çelişen değerlerin ikisi de gösterildi", "Both conflicting values shown"],
-    ["abstention_rate", "Kaynakta olmayan bilgiden kaçınma", "Abstention when sources lack the fact"],
-  ];
-  const sr = s.reference || {}, mr = m.reference || {};
-  const refTable = Object.keys(mr).length ? `<h3>${tr("K12 referans cevaplı ölçütler", "K12 reference-answer metrics")}</h3>
-    <div class="table-wrap"><table><thead><tr><th scope="col">${tr("Metrik", "Metric")}</th><th scope="col">${tr("Tek ajan", "Single agent")}</th><th scope="col">${tr("Çok ajan", "Multi-agent")}</th></tr></thead><tbody>
-    ${refRows.map(([key, t, e]) => `<tr><th scope="row">${tr(t, e)}</th><td>${pct(sr[key])}</td><td>${pct(mr[key])}</td></tr>`).join("")}
-    ${["easy", "medium", "hard"].map(d => `<tr><th scope="row">${tr("Kapsam", "Recall")} · ${d}</th><td>${pct(sr.by_difficulty?.[d]?.fact_recall)}</td><td>${pct(mr.by_difficulty?.[d]?.fact_recall)}</td></tr>`).join("")}
-    </tbody></table></div><small>${tr("Olgular sayı + terim eşleşmesiyle, dilden bağımsız puanlanır. 'Çelişkili' iddialar kesin bulgu sayılmaz; yalnızca çelişkinin gösterilip gösterilmediğinde kullanılır.", "Facts are scored language-independently by number + term matching. 'Conflicting' claims are not counted as definite findings; they only count toward showing the conflict.")}</small>` : "";
-  const records = (result.records || []).map(r => `<tr><td>${h(r.case_id)}</td><td>${h(r.method)}</td><td>${h(r.status)}</td><td>${r.duration_ms}</td><td>${r.model_calls}</td><td>${r.search_calls}</td><td>${h(r.total_tokens ?? "—")}</td><td>${r.asserted}/${r.claims}</td><td>${h(r.error || "")}</td></tr>`).join("");
-  return `<article class="card eval-result"><h2>${h(new Date(result.created_at).toLocaleString(locale()))} · ${h(result.provider === "offline" ? tr("Çevrimdışı", "Offline") : engineName(result.provider))}</h2>
-    <div class="row">${kind}${tag(h(result.model_name))}${tag(result.eval_id)}</div>
-    <div class="split eval-layout"><div>${table}</div><div>${evalChart(s, m)}</div></div>
-    ${refTable}
-    <details><summary>${tr("Deney koşulları", "Experimental conditions")}</summary><ul>
-      <li>${tr("Aynı sorular", "Same questions")}: ${c.same_questions ? "✓" : "—"} · ${tr("Aynı model", "Same model")}: ${c.same_model ? "✓" : tr("geçerli değil (simülasyon)", "n/a (simulation)")}</li>
-      <li>${tr("Kaynak erişimi", "Source access")}: ${h(c.source_access)}</li><li>${h(c.budget_note)}</li><li>${tr("Vakalar", "Cases")}: ${h(Array.isArray(c.cases) ? c.cases.join(", ") : c.cases)}</li>
-      <li>${tr("Veri seti", "Dataset")}: ${h((c.dataset || "k11").toUpperCase())}${c.model_override ? " · " + tr("bu değerlendirme için seçilen yerel model", "local model chosen for this evaluation") : ""}</li></ul></details>
-    ${records ? `<details><summary>${tr("Vaka kayıtları", "Case records")}</summary><div class="table-wrap"><table><thead><tr>${["Case", tr("Yöntem", "Method"), tr("Durum", "Status"), "ms", "LLM", tr("Arama", "Search"), "Token", tr("İddia", "Claims"), tr("Hata", "Error")].map(x => `<th>${x}</th>`).join("")}</tr></thead><tbody>${records}</tbody></table></div></details>` : ""}</article>`;
-}
-
-async function renderEvaluationPage(revision) {
-  clearTimeout(evalTimer);
-  document.title = tr("Değerlendirme", "Evaluation") + " · " + name();
-  let data;
-  try { data = await api("/api/evaluations"); } catch (error) { if (revision === state.revision) showError(error); return; }
-  if (revision !== state.revision) return;
-  const running = data.jobs.filter(j => j.status === "running");
-  const failed = data.jobs.filter(j => j.status === "failed");
-  const latestLive = {};
-  for (const r of data.results) if (!r.is_simulated && !latestLive[r.provider]) latestLive[r.provider] = r;
-  const providerCols = ["evren", "local_llm"];
-  const providerTable = `<div class="table-wrap"><table><thead><tr><th scope="col">${tr("Metrik (çok ajan / tek ajan)", "Metric (multi / single)")}</th>${providerCols.map(p => `<th scope="col">${engineName(p)}</th>`).join("")}</tr></thead><tbody>
-    ${METRIC_ROWS.map(([key, , t, e]) => `<tr><th scope="row">${tr(t, e)}</th>${providerCols.map(p => {
-      const r = latestLive[p];
-      return `<td>${r ? `${h(r.summary.multi_agent[key])} / ${h(r.summary.single_agent[key])}` : `<small>${tr("Canlı çalıştırma yok — doğrulanmadı", "No live run — unverified")}</small>`}</td>`;
-    }).join("")}</tr>`).join("")}</tbody></table></div>`;
-  const human = Object.entries(data.human || {});
-  main.innerHTML = `<h1>${tr("Tek ajan ve çok ajan değerlendirmesi", "Single vs multi-agent evaluation")}</h1>
-    ${card(tr("Değerlendirme başlat", "Start an evaluation"), `<form id="eval-form" class="row">
-      ${select("mode", tr("Tür", "Type"), [["offline", tr("Çevrimdışı simülasyon (model çağrısı yok)", "Offline simulation (no model calls)")], ["live", tr("Canlı (gerçek model)", "Live (real model)")]], "offline")}
-      ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), providerOptions(), state.draft.llm_provider || "evren")}
-      ${select("dataset", tr("Veri seti", "Dataset"), [["k11", tr("K11 — 10 soru (eski ölçüt)", "K11 — 10 questions (legacy metric)")], ["k12", tr("K12 — 23 vaka, referans cevaplı (yalnızca canlı)", "K12 — 23 cases with reference answers (live only)")]], "k11")}
-      <label>${tr("Yerel model (yalnızca bu değerlendirme)", "Local model (this evaluation only)")}<select name="local_model"><option value="">${tr("Varsayılan", "Default")}${data.default_local_model ? ` (${h(data.default_local_model)})` : ""}</option></select></label>
-      <label>${tr("Vakalar (boş = tümü)", "Cases (empty = all)")}<input name="case_ids" placeholder="Q01,Q02 / R01,R19"></label>
-      <button class="primary" ${running.length ? "disabled" : ""}>${tr("Başlat", "Start")}</button></form>
-      <small>${tr("Canlı değerlendirme seçilen sağlayıcıyla her vaka için tek ajan ve çok ajan yöntemlerini aynı sorular ve aynı sabit kaynaklarla çalıştırır; yerel modelde uzun sürebilir.", "A live evaluation runs both methods per case with the selected provider, the same questions and the same fixed sources; it can take long on a local model.")}</small>
-      <small>${tr("Yerel model seçimi yalnızca bu değerlendirmeyi etkiler; varsayılan model Ayarlar'da değişmeden kalır.", "The local model choice affects only this evaluation; the default model in Settings stays unchanged.")}</small>
-      ${running.map(j => `<p class="warn alert" role="status">${tr("Çalışıyor", "Running")} · ${h(j.mode)} · ${h(engineName(j.provider))}${j.local_model ? " · " + h(j.local_model) : ""} · ${h((j.dataset || "k11").toUpperCase())} · ${h(j.progress)}</p>`).join("")}
-      ${failed.slice(-2).map(j => `<p class="bad alert">${tr("Başarısız", "Failed")} · ${h(j.mode)} · ${h(j.error)}</p>`).join("")}
-      <p id="eval-error" class="bad" role="alert" hidden></p>`)}
-    ${card(tr("Sağlayıcıya göre son canlı sonuçlar", "Latest live results by provider"), providerTable)}
-    ${card(tr("İnsan değerlendirmesi (otomatik metriklerden ayrı)", "Human evaluation (separate from automatic metrics)"), human.length ? `<div class="table-wrap"><table><thead><tr>
-      ${[["Motor", "Engine"], ["Doğru", "Correct"], ["Yanlış", "Incorrect"], ["Emin değil", "Unsure"], ["Doğruluk", "Accuracy"]].map(([t, e]) => `<th scope="col">${tr(t, e)}</th>`).join("")}</tr></thead><tbody>
-      ${human.map(([engine, v]) => `<tr><td>${h(engineName(engine) !== "—" ? engineName(engine) : engine)}</td><td>${v.correct}</td><td>${v.incorrect}</td><td>${v.unsure}</td><td>${pct(v.accuracy)}</td></tr>`).join("")}</tbody></table></div>`
-      : `<p class="muted">${tr("Henüz insan etiketi yok. Bir raporun “Doğrulama” sekmesinden iddiaları etiketleyin.", "No human labels yet. Label claims from a report's “Verification” tab.")}</p>`)}
-    ${data.results.map(evalResultCard).join("") || card(tr("Sonuç yok", "No results"), `<p class="muted">${tr("Henüz değerlendirme çalıştırılmadı.", "No evaluation has been run yet.")}</p>`)}`;
-  if (running.length) evalTimer = setTimeout(() => { if (route() === "/evaluation") void renderEvaluationPage(state.revision); }, 4000);
-  void fillLocalModelOptions();
-}
-
-async function fillLocalModelOptions() {
-  const sel = document.querySelector('#eval-form [name="local_model"]');
-  if (!sel) return;
-  try {
-    const res = await api("/api/llm/local/models");
-    for (const id of res.models || []) {
-      if (/embed/i.test(id)) continue;
-      const opt = document.createElement("option");
-      opt.value = id; opt.textContent = id;
-      sel.append(opt);
-    }
-  } catch { /* yerel sunucu yoksa yalnızca varsayılan seçenek kalır */ }
-}
-
-document.addEventListener("submit", async event => {
-  if (event.target.id !== "eval-form") return;
-  event.preventDefault();
-  const data = new FormData(event.target);
-  const button = event.target.querySelector(".primary");
-  button.disabled = true;
-  try {
-    await postJson("/api/evaluations", {mode: data.get("mode"), llm_provider: data.get("llm_provider"),
-      dataset: data.get("dataset"), local_model: data.get("local_model") || null,
-      case_ids: String(data.get("case_ids") || "").split(/[\s,]+/).filter(Boolean).slice(0, 25)});
-    await renderEvaluationPage(state.revision);
-  } catch (error) {
-    const out = document.querySelector("#eval-error");
-    out.hidden = false;
-    out.textContent = error.message;
-    button.disabled = false;
-  }
 });

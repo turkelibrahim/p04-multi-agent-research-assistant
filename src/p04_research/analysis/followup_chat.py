@@ -15,11 +15,11 @@ from __future__ import annotations
 import re
 
 from p04_research.analysis.grounded_qa import Passage, answer_with_passages, extractive_answer
+from p04_research.analysis.ranking import bm25_scores
 from p04_research.config import AppConfig, redact_secrets
 from p04_research.db.repository import ResearchRepository
 from p04_research.models import RunBundle
 from p04_research.providers.base import ProviderError
-from p04_research.rag.embeddings import bm25_scores
 
 _RESEARCH_INTENT = re.compile(
     r"\b(araştır|ara\b|bul\b|ek kaynak|yeni kaynak|daha fazla kaynak|genişlet|search|look up|find (more|new)|"

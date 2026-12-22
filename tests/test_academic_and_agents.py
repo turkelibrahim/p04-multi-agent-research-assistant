@@ -211,8 +211,8 @@ def test_planner_selects_agents_dynamically_by_mode_and_topic():
     sqs = _sqs("What transformer architecture is used?", "What is the hallucination rate?")
     assert select_agents("LLM architecture effect", sqs, "web") == ["web", "technical", "evidence"]
     assert select_agents("Tarihçe nedir", _sqs("Kim kurdu"), "academic") == ["academic"]
-    hybrid = select_agents("history of a city", _sqs("who founded it"), "hybrid", has_documents=True)
-    assert hybrid == ["web", "academic", "documents"]
+    hybrid = select_agents("history of a city", _sqs("who founded it"), "hybrid")
+    assert hybrid == ["web", "academic"]
     assert select_agents("q", sqs, "web", requested=["evidence", "documents"]) == ["evidence"]
 
 

@@ -641,6 +641,27 @@ def _detect_undefined_percentage_generalization(
     return None
 
 
+_HISTORICAL_YEAR = re.compile(r"\b(?:1\d{3}|20\d{2})\b")
+
+
+def _historical_measurement_only(statement: str, quote: str, chunk: str) -> bool:
+    """A dimension at construction alone cannot establish a present-day measurement."""
+    if _HISTORICAL_YEAR.search(statement) or not re.search(
+        r"\b(?:metredir|metre yüksekliğindedir|metre uzunluğundadır|is \d[\d.,]* (?:meters|metres|feet))\b",
+        statement, re.I,
+    ):
+        return False
+    text = normalize_whitespace_nfc(chunk)
+    excerpt = normalize_whitespace_nfc(quote)
+    start = text.find(excerpt)
+    if start < 0 or re.search(r"\b(?:bugün|günümüzde|currently|today|now)\b", excerpt, re.I):
+        return False
+    context = text[max(0, start - 100):start] + excerpt
+    return bool(_HISTORICAL_YEAR.search(context) and re.search(
+        r"\b(?:tamamlandı|inşa edildi|açıldı|was built|was completed|opened)\b", context, re.I,
+    ))
+
+
 def enforce_verification_guardrails(
     claim: ClaimRecord,
     raw_verification: VerifiedClaimLLM,
@@ -856,6 +877,43 @@ def enforce_verification_guardrails(
         rationale = f"{rationale} {note}".strip()
         missing_info = missing_info or ("Doğrudan ölçüm veya resmî kayıt gerekli." if language == "tr"
                                         else "A direct measurement or official record is needed.")
+
+    if verdict == VerdictStatus.SUPPORTED and supporting_items and all(
+        _historical_measurement_only(claim.statement, item.quote, chunks_by_id[item.chunk_id].excerpt_text)
+        for item in supporting_items
+    ):
+        verdict = VerdictStatus.INSUFFICIENT
+        missing_info = (
+            "Alıntı yapının geçmişteki ölçüsünü bildiriyor. Güncel ölçüm için ayrı bir kaynak gerekli."
+            if language == "tr" else
+            "The excerpt describes a historical dimension. A current measurement is needed."
+        )
+        rationale = missing_info
+        guardrail_notes.append(missing_info)
+
+    # A source that gives only the measurement cannot corroborate its date.
+    # Keep partial quotes as context, without counting them as independent proof.
+    if verdict == VerdictStatus.SUPPORTED and _HISTORICAL_YEAR.search(claim.statement):
+        numbers = _claim_numbers(claim.statement)
+        if len(numbers) >= 2:
+            for item in supporting_items:
+                if not numbers <= _claim_numbers(item.quote):
+                    item.role = EvidenceRole.CONTEXT
+            complete = [item.source_id for item in supporting_items if item.role == EvidenceRole.SUPPORTING]
+            independent_ids = get_independent_source_ids(complete, sources_by_id)
+            independent_count = len(independent_ids)
+            if not independent_count or (
+                independent_count == 1
+                and sources_by_id[independent_ids[0]].source_type == SourceType.NEWS_BLOG_OPINION
+            ):
+                verdict = VerdictStatus.INSUFFICIENT
+                missing_info = (
+                    "Yılı ve sayısal değerleri birlikte destekleyen bağımsız kanıt gerekli."
+                    if language == "tr" else
+                    "Independent evidence linking the year and the numerical values is required."
+                )
+                guardrail_notes.append(missing_info)
+                rationale = missing_info
 
     single_source_warning: str | None = None
     if verdict == VerdictStatus.SUPPORTED and independent_count == 1:

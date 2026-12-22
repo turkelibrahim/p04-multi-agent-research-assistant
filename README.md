@@ -3,7 +3,7 @@
 Türkçe veya İngilizce araştırma sorularını alt sorulara bölen, canlı web kaynaklarından kanıt toplayan, iddiaları birebir alıntılarla doğrulayan ve tüm geçmişi SQLite üzerinde saklayarak kurumsal **PDF / Markdown / JSON / ZIP** rapor üreten yerel web uygulamasıdır.
 
 - **Öne çıkan özellikler:** 7 düğümlü LangGraph akışı, çift sağlayıcı desteği (**EVREN uzak API** ve **OpenAI uyumlu okul/yerel LLM API'si**), deterministik alıntı ve kaynak doğrulama, 0–100 kalite puanlama, canlı SSE ilerleme takibi ve çevrimdışı demo modu.
-- **Akademik platform (v7):** Web / Akademik / Hibrit kapsam (arXiv, Semantic Scholar, Crossref), paralel ajanlar (Web, Akademik, Teknik, Kanıt, Belgeler), PDF yükleme + yerel gömmelerle RAG, makale karşılaştırma tablosu, plan onayı (insan-döngüde), çelişki ve araştırma boşluğu analizi, iddia durum etiketleri, takip sohbeti, DOCX ve APA/IEEE akademik rapor, tek ajan / çok ajan değerlendirme paneli.
+- **Araştırma kapsamı** — Yeni araştırma ekranından Web, Akademik veya Hibrit kapsamı seçin. Planı onaylayabilir, raporda makaleleri karşılaştırabilir, kanıtları inceleyebilir ve takip soruları sorabilirsiniz. Sol menüde Yeni araştırma ve Ayarlar bulunur.
 - **Belgeler:** [Mimari ve diyagramlar](docs/ARCHITECTURE.md) · [v7 Uygulama, Test ve Kabul Raporu](docs/akademik-platform-raporu.md) · [Akademik kanıt derlemesi (Markdown)](docs/yapay-zeka-egitim-ozerklik-akademik-durustluk-derlemesi.md) / [DOCX](docs/yapay-zeka-egitim-ozerklik-akademik-durustluk-derlemesi.docx) · [PR #1 Önce–Sonra Görselleri](docs/degisiklikler.md)
 
 ---
@@ -36,13 +36,12 @@ Tüm veriler yerel **SQLite** veritabanında (şema v8; yükseltme öncesi otoma
 | **Plan onayı (HITL)** | "Başlamadan önce araştırma planını incele" kutusu | Alt soruları düzenle / ekle / sil, sonra onayla; işaretlenmezse otomatik mod |
 | **Arka planda araştırma** | Araştırma başladıktan sonra sol menüdeki diğer sayfalara geçin | Çalışma sürer; yan menüdeki durum bağlantısıyla ilerlemeye veya tamamlanan rapora dönün |
 | **Geçmiş sayfaları** | Sol menü → *Geçmişte ara* listesinin altı | Her sayfada 5 araştırma; sayfa numaraları ve önceki/sonraki düğmeleri |
-| **PDF + RAG** | Sol menü → *Yüklenen belgeler* | Gömme: Ollama `nomic-embed-text` (yoksa sözcüksel yedek); taranmış sayfalar için **isteğe bağlı yerel OCR** (`pip install -e ".[ocr]"`, yüklemede *OCR uygula*) |
 | **Makale karşılaştırma** | Rapor → *Makaleler ve karşılaştırma* | Her hücre kaynaktan birebir alıntıyla doğrulanır; CSV/JSON dışa aktarım |
 | **Doğrulama ve insan etiketi** | Rapor → *Doğrulama* | Verified / Partially Supported / Unsupported / Conflicting; kaynak güvenilirliği ayrı eksen |
 | **Çelişki ve boşluklar** | Rapor → *Çelişkiler ve boşluklar* | Boşluklar yalnızca incelenen kaynaklar içinde iddia edilir |
 | **Takip sohbeti** | Rapor → *Takip sohbeti* | Geçmiş SQLite'ta; gerekirse tek yeni arama |
 | **Akademik rapor** | Rapor → *PDF* veya *Akademik dışa aktar* | PDF, DOCX veya Markdown, APA ya da IEEE; özet, yöntem, literatür, alt soruya göre bulgular, kanıt tablosu, tartışma, sınırlılıklar ve kaynakça |
-| **Değerlendirme** | Sol menü → *Değerlendirme* | Çevrimdışı simülasyon ile canlı sonuçlar ayrı; insan etiketleri ayrı tabloda |
+| **Tek ajan ve çok ajan karşılaştırması** | Terminalden değerlendirme koşucusu veya `/api/evaluations` | K11 çevrimdışı çalışabilir. K12 canlı model gerektirir. |
 
 ---
 
@@ -123,15 +122,11 @@ TAVILY_API_KEY=
 # Ana LLM kullanılamazsa: stop (durdur) veya continue (yerel kural tabanlı motorla devam et)
 FALLBACK_POLICY=stop
 
-# --- Akademik arama ve belge arama (RAG) — hepsi isteğe bağlı ---
+# --- Akademik kaynaklar (isteğe bağlı) ---
 ACADEMIC_SOURCES=arxiv,semantic_scholar,crossref
 SEMANTIC_SCHOLAR_API_KEY=        # anahtarsız istekler sık 429 alır
 CROSSREF_MAILTO=                 # Crossref "polite pool" için iletişim adresi
 ACADEMIC_FETCH_FULLTEXT=0        # 1: erişilebilen arXiv tam metinlerini indir
-EMBEDDING_MODEL=nomic-embed-text # yerel Ollama gömme modeli (ollama pull nomic-embed-text)
-MAX_UPLOAD_MB=25
-MAX_PDF_PAGES=400
-OCR_MAX_PAGES=30                 # isteğe bağlı OCR yalnızca kullanıcı seçerse, en çok bu kadar sayfaya
 SEARCH_CONCURRENCY=3
 EVREN_CONCURRENCY=2
 LOCAL_LLM_CONCURRENCY=1
@@ -242,8 +237,6 @@ Açılan adresler:
 | `GET` | `/api/history/export.zip` | Tüm geçmişi ZIP olarak indirme |
 | `POST` | `/api/research/plan` | Plan önizleme (onaylı plan `approved_plan` ile `/api/research/stream`'e gönderilir) |
 | `GET` | `/api/academic/search` · `/api/academic/doi/{doi}` | Akademik arama ve DOI doğrulama |
-| `POST` / `GET` / `DELETE` | `/api/documents` · `/api/documents/{id}` · `/api/documents/{id}/pages/{n}` | PDF yükleme, listeleme, sayfa görüntüleme, silme |
-| `POST` | `/api/documents/ask` | Yüklenen belgelere kanıta dayalı soru |
 | `POST` / `GET` | `/api/runs/{id}/comparison` · `/comparison/export?format=csv\|json` | Makale karşılaştırma tablosu |
 | `GET` / `POST` / `DELETE` | `/api/runs/{id}/chat` | Takip sohbeti |
 | `GET` / `POST` | `/api/runs/{id}/labels` | İddialara insan etiketi |
@@ -272,7 +265,7 @@ $env:P04_DB_PATH = "$env:TEMP\p04_eval.db"   # değerlendirmeyi ayrı veritaban�
 olmayan bilgi / kaçınma (3) senaryolarıdır. Puanlama (`reference_scoring.py`) dilden bağımsızdır: bir iddia,
 referans olgunun **tüm sayılarını** ve her terim grubundan bir kökü içeriyorsa doğru sayılır; tuzakla eşleşirse
 yanlıştır. Eski K11 ölçütü (Türkçe altın cümleyle sözcük örtüşmesi) karşılaştırma için korunur.
-Değerlendirme sayfasında veri seti ve **yalnızca o koşu için** yerel model seçilebilir.
+Terminalde `--dataset k11` veya `--dataset k12 --mode live` kullanın. API üzerinden tüm vakaları çalıştırmak için `case_ids` alanını göndermeyin. Boş liste ve bilinmeyen kimlikler HTTP 422 döndürür. Önceki sürümlerde yüklenen dosyalara ait veriler silinmez. Yeni dosya yükleme kapalıdır. PDF ve DOCX rapor çıktıları kullanılabilir.
 
 ### macOS ve Linux
 ```bash
@@ -283,7 +276,7 @@ PYTHONPATH=src python -m p04_research.eval.runner --mode offline
 
 Mevcut doğrulama durumu:
 - **Ruff:** `0` hata (`All checks passed!`)
-- **pytest:** `262` test başarılı, `1` atlandı (2026-12-22)
+- **pytest:** Çevrimdışı testlerden sonra canlı EVREN testi için ortamda `EVREN_API_KEY` tanımlı olmalıdır. [Son doğrulama](docs/dogrulama.md)
 - Canlı uçtan uca sonuçlar ve EVREN / Ollama ayrımlı kabul tablosu: [docs/akademik-platform-raporu.md](docs/akademik-platform-raporu.md)
 - Kalite/güvenilirlik çalışması, K12 önce/sonra ve model karşılaştırması: [docs/kalite-guvenilirlik-raporu.md](docs/kalite-guvenilirlik-raporu.md)
 - Testler gerçek `data/research_assistant.db` dosyasına dokunmaz; dokunursa test oturumu başarısız olur.
@@ -320,11 +313,10 @@ src/p04_research/
     mock_demo.py                # 5 çevrimdışı demo senaryosu
     academic_search.py          # arXiv / Semantic Scholar / Crossref + DOI doğrulama
     llm_factory.py              # Sağlayıcıdan bağımsız LLM oluşturma
-  rag/                          # PDF doğrulama, parçalama, yerel gömme, hibrit arama
   analysis/                     # Kanıt analizi, karşılaştırma, kanıta dayalı soru-cevap, sohbet
   security/                     # Talimat enjeksiyonu koruması
   workflow/                     # LangGraph akışı, düğümler, ajanlar, plan önizleme, i18n
-  db/                           # SQLite şeması (v7), yedekli göçler ve repository
+  db/                           # SQLite şeması (v8), yedekli göçler ve repository
   export/                       # Akademik PDF/DOCX/Markdown (APA/IEEE), kısa Markdown
   eval/                         # K11 tek ajan vs. çok ajan değerlendirme koşucusu
 tests/                          # 261 otomatik çevrimdışı test (+1 anahtar gerektiren canlı EVREN testi)

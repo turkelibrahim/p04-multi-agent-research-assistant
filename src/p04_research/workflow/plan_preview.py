@@ -83,7 +83,7 @@ def preview_plan(
                        assigned_agents=list(sq.assigned_agents)) for i, sq in enumerate(out.sub_questions)]
     options = config.research_options
     agents = ["web"] if mode == "demo" else select_agents(
-        question, sqs, research_mode, requested=list(options.agents), has_documents=bool(options.document_ids))
+        question, sqs, research_mode, requested=list(options.agents))
     total = config.max_search_calls_for_depth(depth)
     reserve = 1 if depth == "standard" and total > 1 else 0
     tasks, skipped = build_agent_tasks(question, sqs, out.initial_queries[:max_q], agents,
