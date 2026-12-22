@@ -654,7 +654,7 @@ class EvrenLLMProvider:
             "For each sub-question optionally set assigned_agents from: web (general web), academic (scholarly papers), "
             "technical (specifications, documentation, benchmarks), evidence (statistics, measured outcomes)."
         )
-        payload = json.dumps({"question": question, "topic": extract_topic(question), "detailed": wants_detail(question), "language": language, "depth": depth}, ensure_ascii=False)
+        payload = json.dumps({"question": question, "topic": extract_topic(question), "detailed": wants_detail(question), "language": language, "depth": depth}, ensure_ascii=False, separators=(",", ":"))
         return self._parse_structured(system, payload, PlannerOutput)
 
     def _bounded_evidence_payload(
@@ -710,25 +710,33 @@ class EvrenLLMProvider:
                 "input_budget", f"{self.provider_label} girdi sınırı soru ve zorunlu alanlar için yetersiz.",
                 retryable=False,
             )
+        # Dizilere eklenen JSON uzunluklarını ve ayraçları tek tek say.
+        # Her parçadan sonra tüm kanıtları yeniden serileştirmeye gerek yok.
+        used = len(payload)
         selected_sources: set[str] = set()
+        seen_excerpts: set[tuple[str, str]] = set()
         for chunk in candidates:
             new_source = chunk.source_id not in selected_sources
-            if new_source:
-                fields["sources"].append(source_metadata(sources_by_id[chunk.source_id]))
+            meta = source_metadata(sources_by_id[chunk.source_id]) if new_source else None
             # Modelin ihtiyaç duyduğu alanlar yalnızca kimlikler ve metin; tur/uzunluk/sorgu meta verisi gönderilmez
             chunk_dict = {"chunk_id": chunk.chunk_id, "source_id": chunk.source_id, "excerpt_text": chunk.excerpt_text}
             if self.max_chunk_chars_override and len(chunk_dict["excerpt_text"]) > self.max_chunk_chars_override:
                 chunk_dict["excerpt_text"] = chunk_dict["excerpt_text"][: self.max_chunk_chars_override]
-            fields["chunks"].append(chunk_dict)
-            candidate = encode(fields)
-            if len(candidate) <= cap:
-                payload = candidate
+            key = (chunk.source_id, chunk_dict["excerpt_text"])
+            if key in seen_excerpts and chunk.chunk_id not in required:
+                continue
+            extra = len(encode(chunk_dict)) + bool(fields["chunks"])
+            if meta is not None:
+                extra += len(encode(meta)) + bool(fields["sources"])
+            if used + extra > cap:
+                continue
+            if meta is not None:
+                fields["sources"].append(meta)
                 selected_sources.add(chunk.source_id)
-            else:
-                fields["chunks"].pop()
-                if new_source:
-                    fields["sources"].pop()
-        return payload, len(chunks) - len(fields["chunks"])
+            fields["chunks"].append(chunk_dict)
+            seen_excerpts.add(key)
+            used += extra
+        return encode(fields), len(chunks) - len(fields["chunks"])
 
     # --- Paralel parçalı çalışma -------------------------------------------------
 

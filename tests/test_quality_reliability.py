@@ -777,3 +777,39 @@ def test_academic_filter_ignores_conversational_filler(title):
     planner_query = "Mikroplastiklerin nerede bulunabileceği hakkında bilgi edinebilir miyim?"
     assert academic_source_on_topic(q, [planner_query], title, "") is False
     assert academic_source_on_topic(q, [planner_query], "Mikroplastiklerin Bulunduğu Ortamlar Hakkında Bilgi", "")
+
+
+def test_long_semantic_retry_after_skips_queued_calls(_fast_limiters, monkeypatch):
+    from p04_research.providers.base import ProviderError
+
+    monkeypatch.setattr(acad, "CIRCUIT", acad.CircuitBreaker())
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, headers={"Retry-After": "600"})
+
+    provider = AcademicSearchProvider(AppConfig(semantic_scholar_api_key="test"),
+                                      http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    for _ in range(2):
+        with pytest.raises(ProviderError, match="atlanıyor"):
+            provider.search_semantic_scholar("study", 3)
+    assert len(calls) == 1
+    assert 590 < acad.CIRCUIT.remaining("semantic_scholar") <= 600
+
+
+def test_compact_evidence_preserves_required_ids_and_budget():
+    from p04_research.models import EvidenceChunk
+    from p04_research.providers.evren_llm import EvrenLLMProvider
+
+    provider = EvrenLLMProvider(AppConfig(evren_api_key="test-only"))
+    src = SourceRecord(source_id="S1", url="https://a.org", normalized_url="https://a.org", title="A", publisher="a.org",
+                       retrieved_at="2026-12-20", content_fingerprint="x")
+    chunks = [EvidenceChunk(chunk_id=f"E{i}", source_id="S1", round_no=1, excerpt_text='İstanbul "özel"\nörnek',
+                            char_count=22, query_used="örnek") for i in range(3)]
+    payload, omitted = provider._bounded_evidence_payload("", {"round_no": 1}, [src], chunks, {"E1", "E2"})
+    assert omitted == 1
+    assert [c["chunk_id"] for c in json.loads(payload)["chunks"]] == ["E1", "E2"]
+    provider.max_input_chars_override = len(payload) - 1
+    smaller, omitted = provider._bounded_evidence_payload("", {"round_no": 1}, [src], chunks, {"E1", "E2"})
+    assert len(smaller) < len(payload) and omitted == 2
