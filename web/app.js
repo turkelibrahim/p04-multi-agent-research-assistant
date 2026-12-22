@@ -103,13 +103,14 @@ function renderHome() {
   const onboarding = state.config && (!state.config.has_llm_key || !state.config.has_tavily_key)
     ? card(tr("İlk araştırmanı başlat","Start your first research"),`<img class="onboarding-logo" src="/static/logo.svg" alt="" width="48" height="48"><ol><li>${tr("Hazır bir soruyu seçerek Demo modunu dene.","Try Demo with a sample question.")}</li>
       <li>${tr("Canlı araştırma için API anahtarlarını .env dosyasında yapılandır.","Configure live research API keys in the .env file.")}</li></ol>`) : "";
-  main.innerHTML = `<h1>${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
+  main.innerHTML = `<h1 class="research-title">${tr("Ne araştırmak istiyorsun?", "What would you like to research?")}</h1>${onboarding}
     <form class="card" id="research" novalidate>
-      <label for="question">${tr("Araştırma sorusu", "Research question")}</label>
+      <label class="question-label" for="question"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>${tr("Araştırma sorusu", "Research question")}</label>
+      <div class="question-box">
       <textarea id="question" name="question" maxlength="2000" aria-describedby="question-info form-error" placeholder="${tr("Örneğin Anıtkabir nasıl inşa edildi?", "For example, how was Anıtkabir built?")}">${h(d.question)}</textarea>
-      <div class="row between muted" id="question-info"><span id="question-type"></span><span id="question-count"></span></div>
+      <div class="row between muted" id="question-info"><span id="question-type"></span><span id="question-count"></span></div></div>
       <p id="form-error" class="bad" role="alert" hidden></p>
-      <div class="row">
+      <div class="research-fields">
         ${select("mode", tr("Mod", "Mode"), [["live",tr("Canlı Web","Live Web")],["demo","Demo"]], d.mode)}
         ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), [["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]], d.llm_provider || "evren")}
         ${select("depth", tr("Derinlik", "Depth"), [["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]], d.depth)}
@@ -119,7 +120,7 @@ function renderHome() {
       <label class="check"><input type="checkbox" name="review_plan" ${d.review_plan ? "checked" : ""}>
         ${tr("Başlamadan önce araştırma planını incele ve onayla","Review and approve the research plan before starting")}</label>
       ${d.mode === "demo" && (options.research_mode || "web") !== "web" ? `<p class="muted"><small>${tr("Demo modu sabit web kaynaklarıyla çalışır; akademik/hibrit kapsam yalnızca canlı modda uygulanır.","Demo mode uses fixed web sources; academic/hybrid scope applies only in live mode.")}</small></p>` : ""}
-      <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
+      <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
         <div class="grid">
           ${select("source_priority", tr("Kaynak önceliği", "Source priority"), [["balanced",tr("Dengeli","Balanced")],["official",tr("Resmî","Official")],["academic",tr("Akademik","Academic")]], options.source_priority || "balanced")}
           <label>${tr("Başlangıç tarihi","Start date")}<input type="date" name="start_date" value="${h(options.start_date)}"></label>
@@ -129,11 +130,13 @@ function renderHome() {
         </div>
         <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
       </details>
-      <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
+      <div class="row between research-actions"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></div>
     </form>
     <section class="card"><h2>${tr("Örnek sorular", "Sample questions")}</h2><div class="grid">
       ${presets.map(p => `<button type="button" class="sample" data-preset="${h(p.key)}">${h(tr(p.label,p.label_en))}</button>`).join("")}
     </div></section>`;
+  const advanced = document.querySelector("#advanced");
+  advanced.addEventListener("toggle", () => { state.advancedOpen = advanced.open; });
   updateQuestion();
   void estimate();
 }
