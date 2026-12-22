@@ -455,6 +455,12 @@ const agents = [
   ["analyst","Analist","Analyst","📊"], ["verifier","Denetçi","Verifier","🔬"],
   ["reporter","Raportör","Reporter","📝"], ["quality_gate","Kalite denetimi","Quality gate","🛡️"],
 ];
+function agentDuration(ms) {
+  if (!(ms > 0)) return "";
+  if (ms < 1000) return ` · ${ms} ms`;
+  const seconds = new Intl.NumberFormat(locale(), {style:"unit", unit:"second", maximumFractionDigits:1});
+  return " · " + seconds.format(ms / 1000);
+}
 const eventStatus = (status) => ({
   start: tr("Çalışıyor","Running"), finish: tr("Tamamlandı","Complete"), error: tr("Hata","Error"),
   decision: tr("Karar","Decision"), info: tr("Bilgi","Information"),
@@ -491,9 +497,12 @@ function showProgress(job) {
       const running = active && step?.status === "start";
       const tone = step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : running ? "" : "pending";
       return `<li ${running ? 'aria-current="step"' : ""}>
-        <span class="agent-icon" aria-hidden="true">${icon}</span>
-        <div class="agent-info"><div class="agent-heading"><strong>${tr(t,e)}</strong>${tag(label,tone)}</div>
-        ${step ? `<small>${h(step.message)}${step.duration_ms > 0 ? " · " + step.duration_ms + " ms" : ""}${step.summary ? " · " + h(step.summary) : ""}</small>` : ""}</div></li>`;
+        <div class="agent-heading">
+          <strong><span class="agent-icon" aria-hidden="true">${icon}</span>&nbsp;${tr(t,e)}</strong>
+          ${tag(label,tone)}
+        </div>
+        ${step ? `<small>${h(step.message)}${agentDuration(step.duration_ms)}</small>` : ""}
+      </li>`;
     }).join("")}</ol></section>
     <section class="card"><h2>${tr("Canlı günlük","Live log")}</h2><ol class="activity" aria-label="${tr("Araştırma olayları","Research events")}">
     ${events.slice(-40).reverse().map(e => `<li>${h(e.node_label)} · ${h(e.message)} ${e.summary ? " · " + h(reasonLabel(e.summary)) : ""}</li>`).join("")}</ol></section></div>`;
