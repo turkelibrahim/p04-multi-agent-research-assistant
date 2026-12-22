@@ -39,7 +39,7 @@ Tüm veriler yerel **SQLite** veritabanında (şema v8; yükseltme öncesi otoma
 | **Doğrulama ve insan etiketi** | Rapor → *Doğrulama* | Verified / Partially Supported / Unsupported / Conflicting; kaynak güvenilirliği ayrı eksen |
 | **Çelişki ve boşluklar** | Rapor → *Çelişkiler ve boşluklar* | Boşluklar yalnızca incelenen kaynaklar içinde iddia edilir |
 | **Takip sohbeti** | Rapor → *Takip sohbeti* | Geçmiş SQLite'ta; gerekirse tek yeni arama |
-| **Akademik rapor** | Rapor → *Akademik dışa aktar* | DOCX veya Markdown, APA ya da IEEE; özet, yöntem, literatür, alt soruya göre bulgular, kanıt tablosu, tartışma, sınırlılıklar ve kaynakça |
+| **Akademik rapor** | Rapor → *PDF* veya *Akademik dışa aktar* | PDF, DOCX veya Markdown, APA ya da IEEE; özet, yöntem, literatür, alt soruya göre bulgular, kanıt tablosu, tartışma, sınırlılıklar ve kaynakça |
 | **Değerlendirme** | Sol menü → *Değerlendirme* | Çevrimdışı simülasyon ile canlı sonuçlar ayrı; insan etiketleri ayrı tabloda |
 
 ---
@@ -236,7 +236,7 @@ Açılan adresler:
 | `POST` | `/api/research` · `/api/research/stream` | Senkron veya SSE canlı akışlı araştırma başlatma |
 | `GET` / `DELETE` | `/api/runs` · `/api/runs/{run_id}` | Geçmiş listeleme, detay alma ve silme |
 | `POST` | `/api/runs/{run_id}/cancel` · `/api/runs/{run_id}/retry-save` | Koşum durdurma ve başarısız kaydı yeniden deneme |
-| `GET` | `/api/runs/{run_id}/export/pdf` · `/export/md` · `/export/json` | Yönetici PDF, Markdown ve ham JSON dışa aktarımı |
+| `GET` | `/api/runs/{run_id}/export/pdf` · `/export/md` · `/export/json` | Makale biçiminde PDF (`?style=apa` veya `?style=ieee`), kısa Markdown ve ham JSON dışa aktarımı |
 | `GET` | `/api/history/export.zip` | Tüm geçmişi ZIP olarak indirme |
 | `POST` | `/api/research/plan` | Plan önizleme (onaylı plan `approved_plan` ile `/api/research/stream`'e gönderilir) |
 | `GET` | `/api/academic/search` · `/api/academic/doi/{doi}` | Akademik arama ve DOI doğrulama |
@@ -323,7 +323,7 @@ src/p04_research/
   security/                     # Talimat enjeksiyonu koruması
   workflow/                     # LangGraph akışı, düğümler, ajanlar, plan önizleme, i18n
   db/                           # SQLite şeması (v7), yedekli göçler ve repository
-  export/                       # Yönetici PDF, Markdown, akademik Markdown/DOCX (APA/IEEE)
+  export/                       # Akademik PDF/DOCX/Markdown (APA/IEEE), kısa Markdown
   eval/                         # K11 tek ajan vs. çok ajan değerlendirme koşucusu
 tests/                          # 261 otomatik çevrimdışı test (+1 anahtar gerektiren canlı EVREN testi)
 docs/                           # Değişiklik raporları ve ekran görüntüleri

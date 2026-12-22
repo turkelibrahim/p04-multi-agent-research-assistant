@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator  # noqa:
 from p04_research.app_settings import WorkspaceSettings, write_keys  # noqa: E402
 from p04_research.config import AppConfig, load_config, redact_secrets, validate_question  # noqa: E402
 from p04_research.db.repository import ResearchRepository  # noqa: E402
+from p04_research.export.academic_pdf import render_academic_pdf_bytes  # noqa: E402
 from p04_research.export.markdown_export import (  # noqa: E402
     clean_publisher_name,
     clean_report_title,
@@ -42,7 +43,6 @@ from p04_research.export.markdown_export import (  # noqa: E402
     is_statement_duplicate_of_quote,
     render_report_markdown,
 )
-from p04_research.export.pdf_export import render_report_pdf_bytes  # noqa: E402
 from p04_research.models import RunBundle, RunEvent, RunStatus, SourceRecord  # noqa: E402
 from p04_research.providers.base import ProviderError  # noqa: E402
 from p04_research.providers.evren_llm import EvrenLLMProvider  # noqa: E402
@@ -1057,11 +1057,11 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
         )
 
     @api.get("/api/runs/{run_id}/export/pdf")
-    def export_pdf(run_id: str) -> Response:
+    def export_pdf(run_id: str, style: Literal["apa", "ieee"] = "apa") -> Response:
         bundle = repo.load_run_bundle(run_id)
         if bundle is None:
             raise HTTPException(status_code=404, detail="Araştırma kaydı bulunamadı.")
-        pdf_bytes = render_report_pdf_bytes(bundle)
+        pdf_bytes = render_academic_pdf_bytes(bundle, style, repo.load_comparison(run_id))
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
