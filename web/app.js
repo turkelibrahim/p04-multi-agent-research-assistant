@@ -33,7 +33,7 @@ function renderSidebar() {
     ${typeof mainNav === "function" ? mainNav() : ""}
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer">
-      <a href="#/settings">${tr("Ayarlar", "Settings")}</a><div class="row" id="connection-summary"></div>
+      <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
     </div>`;
   renderHistory();
   renderConnections();
