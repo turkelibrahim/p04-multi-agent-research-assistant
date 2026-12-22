@@ -29,12 +29,19 @@ async function api(path, options) {
 
 function renderSidebar() {
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
-  sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+  sidebar.innerHTML = `<div class="brand-row"><a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+    <button type="button" id="theme-toggle" data-dark="${tr("Karanlık temaya geç","Switch to dark theme")}" data-light="${tr("Aydınlık temaya geç","Switch to light theme")}">
+      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path class="moon" d="M21 13a9 9 0 1 1-10-10 7.5 7.5 0 0 0 10 10Z"/>
+        <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+      </svg>
+    </button></div>
     ${typeof mainNav === "function" ? mainNav() : ""}
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer" hidden>
       <a class="sidebar-footer-title" href="#/settings" title="${tr("Bağlantı ayarları", "Connection settings")}">${tr("Bağlantılar", "Connections")}<span aria-hidden="true">›</span></a><div class="row" id="connection-summary"></div>
     </div>`;
+  applyTheme(document.documentElement.dataset.theme);
   renderHistory();
   renderConnections();
 }
@@ -931,7 +938,11 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     ${card(tr("Varsayılanlar","Defaults"),`<div class="row">
     ${select("default_mode",tr("Mod","Mode"),[["auto",tr("Otomatik","Automatic")],["demo","Demo"],["live",tr("Canlı","Live")]],settings.default_mode)}
     ${select("default_depth",tr("Derinlik","Depth"),[["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]],settings.default_depth)}
-    ${select("default_language",tr("Dil","Language"),[["tr","Türkçe"],["en","English"]],settings.default_language)}</div>`)}
+    ${select("default_language",tr("Dil","Language"),[["tr","Türkçe"],["en","English"]],settings.default_language)}
+    <label>${tr("Tema","Theme")}<select id="theme-choice">
+      <option value="light">${tr("Aydınlık","Light")}</option>
+      <option value="dark" ${document.documentElement.dataset.theme === "dark" ? "selected" : ""}>${tr("Karanlık","Dark")}</option>
+    </select></label></div>`)}
     <p role="status" id="settings-notice"></p><button type="submit" class="primary">${tr("Ayarları kaydet","Save settings")}</button>
     </form>${card(tr("Veri yönetimi","Data management"),`<p>${tr("Veritabanı boyutu","Database size")} ·
     ${new Intl.NumberFormat(locale()).format(settings.database_bytes)} B</p>
