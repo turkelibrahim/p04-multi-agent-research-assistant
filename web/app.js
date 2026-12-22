@@ -343,7 +343,6 @@ function showRun(bundle, tab = "report") {
     <strong>${budget ? tr("Bütçe doldu veya süre aşıldı. Elde edilen bulgular gösteriliyor.","Budget or time limit reached. Available findings are shown.") :
       tr("Araştırma tamamlanamadı.","Research could not complete.")}</strong>
     <details><summary>${tr("Ayrıntılar","Details")}</summary>${h(m.error_message)}</details>
-    ${m.llm_engine==="evren" ? `<a href="#/settings">${tr("Bağlantı ve bütçe ayarları","Connection and budget settings")}</a>` : ""}
     <button type="button" data-rerun="same">${tr("Tekrar dene","Try again")}</button></div>` : "";
   const noSources = !m.source_count && !m.error_message ? `<p class="warn alert">${tr("Kaynak bulunamadı. Soruyu genişleterek tekrar dene.","No sources found. Try broadening the question.")}</p>` : "";
   const score = report?.quality_score;

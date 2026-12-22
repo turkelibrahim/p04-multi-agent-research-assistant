@@ -300,7 +300,7 @@ document.addEventListener("submit", async event => {
     const id = state.run.metadata.run_id;
     try {
       await postJson(`/api/runs/${encodeURIComponent(id)}/comparison`, {llm_provider: data.get("llm_provider"), use_llm: data.get("use_llm") === "on"});
-      await loadComparison(id, "");
+      if (event.target.isConnected) await loadComparison(id, "");
     } catch (error) {
       button.disabled = false;
       event.target.insertAdjacentHTML("afterend", `<p class="bad alert">${h(error.message)}</p>`);
@@ -399,31 +399,41 @@ document.addEventListener("submit", async event => {
   if (event.target.id !== "chat-form") return;
   event.preventDefault();
   const form = event.target;
+  const bundle = state.run;
+  const panel = form.closest("#report-panel");
   const data = new FormData(form);
   const message = String(data.get("message")).trim();
   if (message.length < 2) return;
   const button = form.querySelector(".primary");
   button.disabled = true;
-  const log = document.querySelector("#chat-log");
-  log.querySelector(".muted")?.remove();
-  log.insertAdjacentHTML("beforeend", chatMessage({role: "user", content: message}, state.run) + `<li class="muted" id="chat-wait">${tr("Yanıt hazırlanıyor…", "Preparing answer…")}</li>`);
+  const log = panel.querySelector("#chat-log");
+  log.querySelector(":scope > li.muted")?.remove();
+  log.insertAdjacentHTML("beforeend", chatMessage({role: "user", content: message}, bundle) + `<li class="muted" id="chat-wait">${tr("Yanıt hazırlanıyor…", "Preparing answer…")}</li>`);
   try {
-    await postJson(`/api/runs/${encodeURIComponent(state.run.metadata.run_id)}/chat`, {message, llm_provider: data.get("llm_provider"), allow_research: data.get("allow_research") === "on"});
-    await renderChatTab(state.run, document.querySelector("#report-panel"));
-    document.querySelector("#chat-form textarea")?.focus();
+    await postJson(`/api/runs/${encodeURIComponent(bundle.metadata.run_id)}/chat`, {message, llm_provider: data.get("llm_provider"), allow_research: data.get("allow_research") === "on"});
+    if (!form.isConnected) return;
+    await renderChatTab(bundle, panel);
+    if (panel.isConnected) panel.querySelector("#chat-form textarea")?.focus();
   } catch (error) {
-    document.querySelector("#chat-wait")?.remove();
+    log.querySelector("#chat-wait")?.remove();
     log.insertAdjacentHTML("beforeend", `<li class="bad alert">${h(error.message)}</li>`);
     button.disabled = false;
   }
 });
 
 document.addEventListener("click", async event => {
-  if (!event.target.closest("[data-chat-clear]")) return;
+  const clear = event.target.closest("[data-chat-clear]");
+  if (!clear) return;
+  const bundle = state.run;
+  const panel = clear.closest("#report-panel");
   const ok = await confirmAction(tr("Sohbet geçmişi silinsin mi?", "Clear chat history?"), tr("Bu araştırmanın sohbet mesajları silinir; rapor etkilenmez.", "This research's chat messages are deleted; the report is not affected."));
-  if (!ok) return;
-  await api(`/api/runs/${encodeURIComponent(state.run.metadata.run_id)}/chat`, {method: "DELETE"});
-  await renderChatTab(state.run, document.querySelector("#report-panel"));
+  if (!ok || !clear.isConnected) return;
+  try {
+    await api(`/api/runs/${encodeURIComponent(bundle.metadata.run_id)}/chat`, {method: "DELETE"});
+    if (clear.isConnected) await renderChatTab(bundle, panel);
+  } catch (error) {
+    if (clear.isConnected) announce(error.message);
+  }
 });
 
 // Kaynak hariç tutarak yeniden çalıştırma (HITL kaynak seçimi)
