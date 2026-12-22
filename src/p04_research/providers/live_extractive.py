@@ -19,17 +19,22 @@ from p04_research.config import AppConfig
 from p04_research.models import (
     AnalystOutput,
     ClaimRecord,
+    ConflictComparisonItem,
     EvidenceChunk,
     EvidenceRole,
     ExtractedClaimLLM,
+    LimitationItem,
     PlannedSubQuestionLLM,
     PlannerOutput,
     ReporterSynthesisOutput,
+    ReportFindingItem,
+    SourceCategory,
     SourceRecord,
     SourceType,
     SubQuestion,
     SubQuestionStatus,
     SubQuestionUpdateLLM,
+    ThematicSection,
     VerdictStatus,
     VerificationRecord,
     VerifiedClaimLLM,
@@ -46,10 +51,12 @@ from p04_research.verification_rules import (
     clean_report_title,
     compute_topical_relevance,
     extract_topic,
+    is_forum_or_qa_source,
     is_review_source,
     looks_turkish,
     normalize_tr_typos,
     normalize_whitespace_nfc,
+    source_quality_tier,
     wants_detail,
 )
 
@@ -576,6 +583,339 @@ def _build_academic_synthesis(
     return short_answer, assessment
 
 
+_GUARDRAIL_NOISE_RE = re.compile(
+    r"(?:programatik\s+kanıt\s+denetimi|programmatic\s+(?:guardrail|check)|"
+    r"kayıtlı\s+kaynakta\s+birebir\s+ve\s+tam\s+alıntı\s+bulunamadı|"
+    r"no\s+complete\s+verbatim\s+quote\s+verified|"
+    r"denetçi\s+bu\s+iddia\s+için\s+karar\s+üretmedi|"
+    r"verifier\s+produced\s+no\s+decision|"
+    r"kesme\s+sınırında\s+yarım\s+kaldığı\s+için|"
+    r"truncation\s+boundary)",
+    re.IGNORECASE,
+)
+
+_QUESTION_LEADING_EN_RE = re.compile(
+    r"^(?:what\s+(?:are|is|were|was|do|does)\s+(?:the\s+)?|"
+    r"how\s+(?:do|does|did|have|has|can|is|are)\s+|"
+    r"which\s+(?:are|is)?\s*|where\s+(?:do|does|is|are)\s+|"
+    r"to\s+what\s+extent\s+(?:do|does|is|are)\s+)",
+    re.IGNORECASE,
+)
+_QUESTION_TRAILING_TR_RE = re.compile(
+    r"\s*(?:nasıl\s+bir\s+eğilim\s+göster(?:iyor|mektedir)|nasıl\s+(?:değişti|etkiledi|etkilemektedir|çalışır)|"
+    r"ne\s+kadar(?:dır)?|kaç(?:tır|oldu)?|nelerdir|nedir|kimdir|hangileridir|mıdır|midir|mudur|müdür|"
+    r"doğrulandı\s+mı|var\s+mıdır|oldu\s+mu)\s*\?*$",
+    re.IGNORECASE,
+)
+
+
+def is_guardrail_noise(text: str) -> bool:
+    """Yazılımsal doğrulama/guardrail hata mesajlarını bilimsel alan kısıtlarından ayırır."""
+    return bool(_GUARDRAIL_NOISE_RE.search(text or ""))
+
+
+def question_to_theme_heading(sq: SubQuestion, language: str) -> str:
+    """Alt soru metnini ham 'SQ1' veya soru kipi içermeyen akademik tema başlığına dönüştürür."""
+    scope = normalize_whitespace_nfc(sq.scope_note or "").strip(" .?:;-")
+    if 6 <= len(scope) <= 68 and not scope.endswith("?"):
+        return scope[:1].replace("i", "İ").upper() + scope[1:] if language == "tr" else scope[:1].upper() + scope[1:]
+    raw = re.sub(r"^SQ\d+\s*[:·\-—]\s*", "", normalize_whitespace_nfc(sq.text or ""), flags=re.IGNORECASE)
+    if language == "tr":
+        cleaned = _QUESTION_TRAILING_TR_RE.sub("", raw).strip(" ?.!,:;-")
+        cleaned = re.sub(r"\bhangi\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if len(cleaned) < 8:
+            cleaned = raw.rstrip(" ?.!").strip()
+        return cleaned[:1].replace("i", "İ").upper() + cleaned[1:]
+    cleaned = _QUESTION_LEADING_EN_RE.sub("", raw).strip(" ?.!,:;-")
+    cleaned = re.sub(r"\?+$", "", cleaned).strip()
+    if len(cleaned) < 8:
+        cleaned = raw.rstrip(" ?.!").strip()
+    return cleaned[:1].upper() + cleaned[1:]
+
+
+def _dedupe_findings_merging_citations(findings: list[ReportFindingItem]) -> list[ReportFindingItem]:
+    """Aynı olguyu tekrar eden haber/kaynak bulgularını tek ifadede birleştirip kaynak atıflarını toplar."""
+    from p04_research.workflow.finding_groups import same_finding
+
+    merged: list[ReportFindingItem] = []
+    for item in findings:
+        match_idx = next(
+            (idx for idx, prev in enumerate(merged) if same_finding(prev.statement, item.statement)),
+            None,
+        )
+        if match_idx is None:
+            merged.append(item)
+        else:
+            prev = merged[match_idx]
+            combined_cites = list(dict.fromkeys([*prev.citation_ids, *item.citation_ids]))
+            merged[match_idx] = prev.model_copy(update={"citation_ids": combined_cites})
+    return merged
+
+
+def _ensure_inline_cites(statement: str, citation_ids: list[str]) -> str:
+    base = normalize_whitespace_nfc(re.sub(r"\[S\d+\]", "", statement)).rstrip(" .;")
+    if not base:
+        return ""
+    cites = " ".join(f"[{sid}]" for sid in dict.fromkeys(citation_ids) if sid)
+    return f"{base} {cites}." if cites else f"{base}."
+
+
+def build_structured_academic_narrative(
+    *,
+    question: str,
+    language: str,
+    research_mode: str,
+    sub_questions: list[SubQuestion],
+    supported_findings: list[ReportFindingItem],
+    conflicts: list[ConflictComparisonItem],
+    limitations: list[LimitationItem],
+    sources: list[SourceRecord],
+    short_answer: str = "",
+) -> dict:
+    """Doğrulanmış bulgulardan tutarlı Yönetici Özeti, Temel Bulgular, 2-3 Tematik Bölüm, Sonuç ve Kısıtlar üretir."""
+    tr = language == "tr"
+    src_by_id = {s.source_id: s for s in sources}
+    used_sources = [s for s in sources if not s.exclusion_reason and not s.duplicate_of_source_id]
+    acad_sources = [s for s in used_sources if s.source_category == SourceCategory.ACADEMIC]
+    deduped = _dedupe_findings_merging_citations(supported_findings)
+
+    def _finding_priority(item: ReportFindingItem) -> tuple:
+        best_tier = min(
+            (
+                source_quality_tier(
+                    src_by_id[sid].source_type,
+                    src_by_id[sid].url,
+                    src_by_id[sid].source_category == SourceCategory.ACADEMIC,
+                )
+                for sid in item.citation_ids
+                if sid in src_by_id
+            ),
+            default=3,
+        )
+        has_num = bool(_NUMERIC_RE.search(item.statement) or re.search(r"\b\d+(?:[.,]\d+)?\b", item.statement))
+        return (best_tier, -len(item.citation_ids), -int(has_num), -_score_sentence(item.statement, question))
+
+    ranked = sorted(deduped, key=_finding_priority)
+
+    # 1. Key Findings (4-5 en kritik doğrulanmış bulgu)
+    key_bullets = [_ensure_inline_cites(item.statement, item.citation_ids) for item in ranked[:5] if item.statement.strip()]
+    if not key_bullets and conflicts:
+        c0 = conflicts[0]
+        key_bullets.append(
+            f"Kaynaklar arasında farklı ölçümler raporlanmıştır: {c0.statement.rstrip('.')} [{c0.side_a.source_id}] [{c0.side_b.source_id}]."
+            if tr else
+            f"Conflicting measurements are reported across sources: {c0.statement.rstrip('.')} [{c0.side_a.source_id}] [{c0.side_b.source_id}]."
+        )
+
+    # 2. Thematic Sections (alt soruları 2-3 mantıksal temada grupla; asla ham SQ1/C1 basma)
+    sq_groups: list[tuple[str, list[ReportFindingItem], list[ConflictComparisonItem]]] = []
+    handled_sq: set[str] = set()
+    for sq in sub_questions:
+        sq_f = [f for f in deduped if f.sq_id == sq.sq_id]
+        sq_c = [c for c in conflicts if c.sq_id == sq.sq_id]
+        if not sq_f and not sq_c:
+            continue
+        handled_sq.add(sq.sq_id)
+        sq_groups.append((question_to_theme_heading(sq, language), sq_f, sq_c))
+
+    orphan_f = [f for f in deduped if f.sq_id not in handled_sq]
+    orphan_c = [c for c in conflicts if c.sq_id not in handled_sq]
+    if orphan_f or orphan_c:
+        sq_groups.append(("Temel Bulgular ve Kanıt Analizi" if tr else "Core Empirical Findings", orphan_f, orphan_c))
+
+    # Çok sayıda küçük grubu (ör. 4-6 alt soru) 3 dengeli tematik bölüme birleştir
+    while len(sq_groups) > 3:
+        h2, f2, c2 = sq_groups.pop()
+        h1, f1, c1 = sq_groups.pop()
+        merged_heading = h1 if len(f1) >= len(f2) else h2
+        if len(h1) + len(h2) <= 58 and h1.lower() != h2.lower():
+            merged_heading = f"{h1} {'ve' if tr else 'and'} {h2}"
+        sq_groups.append((merged_heading, [*f1, *f2], [*c1, *c2]))
+
+    thematic_sections: list[ThematicSection] = []
+    for heading, grp_findings, grp_conflicts in sq_groups:
+        ordered_f = sorted(grp_findings, key=_finding_priority)
+        sentences: list[str] = [_ensure_inline_cites(f.statement, f.citation_ids) for f in ordered_f]
+        cautions = [f.causation_warning for f in ordered_f if f.causation_warning]
+        if cautions:
+            sentences.append(cautions[0].rstrip(".") + ".")
+        for conf in grp_conflicts[:2]:
+            sentences.append(
+                f"Bu başlık altında kaynaklar farklı değerler bildirmektedir: {conf.statement.rstrip('.')} "
+                f"[{conf.side_a.source_id}] [{conf.side_b.source_id}]."
+                if tr else
+                f"Reviewed sources report differing values on this point: {conf.statement.rstrip('.')} "
+                f"[{conf.side_a.source_id}] [{conf.side_b.source_id}]."
+            )
+        if not sentences:
+            continue
+        # Akıcı okuma için 3-4 cümlede bir paragraf kırılımı yap
+        paras = [" ".join(sentences[i : i + 4]) for i in range(0, len(sentences), 4)]
+        sec_sids = list(dict.fromkeys(
+            [sid for f in ordered_f for sid in f.citation_ids]
+            + [sid for c in grp_conflicts for sid in (c.side_a.source_id, c.side_b.source_id)]
+        ))
+        sec_cids = [f.claim_id for f in ordered_f] + [c.claim_id for c in grp_conflicts]
+        thematic_sections.append(
+            ThematicSection(
+                heading=heading,
+                paragraphs=paras,
+                source_ids=sec_sids,
+                claim_ids=sec_cids,
+            )
+        )
+
+    # 3. Domain & Methodological Limitations (yazılımsal guardrail mesajları hariç)
+    domain_lims: list[str] = []
+    if acad_sources:
+        abs_only = sum(1 for s in acad_sources if s.academic and s.academic.content_scope == "abstract_only")
+        if abs_only:
+            domain_lims.append(
+                f"İncelenen akademik yayınların {abs_only}/{len(acad_sources)} tanesinde tam metin yerine yalnızca makale özeti (abstract) erişilebilir olduğundan yöntem ve alt grup ayrıntıları özet kapsamıyla sınırlıdır."
+                if tr else
+                f"For {abs_only}/{len(acad_sources)} academic publications, only the abstract was accessible; methodological and subgroup details remain bounded to abstract-level reporting."
+            )
+    elif research_mode == "web":
+        domain_lims.append(
+            "Bu araştırma web kapsamıyla yürütülmüştür; hakemli akademik veritabanlarının sistematik taramasını içermez."
+            if tr else
+            "This synthesis was conducted within web scope and does not include a systematic search of peer-reviewed academic databases."
+        )
+
+    for conf in conflicts[:3]:
+        domain_lims.append(
+            f"Ölçüm farklılığı: {conf.statement.rstrip('.')} konusunda [{conf.side_a.source_id}] ve [{conf.side_b.source_id}] kaynakları farklı değerler bildirmektedir; birincil metodoloji farkları netleştirilmeden tekil değer seçilmemiştir."
+            if tr else
+            f"Measurement discrepancy: [{conf.side_a.source_id}] and [{conf.side_b.source_id}] report differing values regarding '{conf.statement.rstrip('.')}'; no single figure is privileged without primary methodological reconciliation."
+        )
+
+    seen_lim: set[str] = set()
+    for lim in limitations:
+        if lim.verdict == VerdictStatus.CONTRADICTED:
+            cids = " ".join(f"[{e.source_id}]" for e in lim.counter_evidence[:2])
+            clean_rat = re.sub(r"\s*Programatik kanıt denetimi:.*$", "", lim.rationale or "", flags=re.I).strip()
+            clean_rat = re.sub(r"\s*Programmatic (?:guardrail|check):.*$", "", clean_rat, flags=re.I).strip()
+            text = (
+                f"Çürütülen varsayım/iddia: '{lim.statement.rstrip('.')}' ifadesi incelenen kanıtlarla ({cids}) doğrulanmamıştır"
+                + (f" ({clean_rat.rstrip('.')})." if clean_rat and not is_guardrail_noise(clean_rat) else ".")
+                if tr else
+                f"Contradicted claim: '{lim.statement.rstrip('.')}' is not supported by the reviewed records ({cids})"
+                + (f" ({clean_rat.rstrip('.')})." if clean_rat and not is_guardrail_noise(clean_rat) else ".")
+            )
+            key = text.lower()
+            if key not in seen_lim:
+                seen_lim.add(key)
+                domain_lims.append(text)
+        elif lim.missing_info and not is_guardrail_noise(lim.missing_info) and not is_guardrail_noise(lim.rationale):
+            info = lim.missing_info.strip().rstrip(".")
+            key = info.lower()
+            if len(info) >= 15 and key not in seen_lim:
+                seen_lim.add(key)
+                domain_lims.append(
+                    f"Kapsam sınırı: {info}." if tr else f"Scope limitation: {info}."
+                )
+
+    single_src_count = sum(1 for f in deduped if (f.independent_support_count or len(f.citation_ids)) <= 1)
+    if deduped and single_src_count == len(deduped):
+        domain_lims.append(
+            "Doğrulanan bulgular tekil bağımsız kaynaklara dayanmaktadır; çoklu bağımsız çalışma ile çapraz tekrar (replikasyon) kanıtı sınırlıdır."
+            if tr else
+            "Verified findings each rest on a single independent source; cross-study replication evidence within the retrieved corpus is limited."
+        )
+
+    unanswered_sqs = [sq.text for sq in sub_questions if sq.status == SubQuestionStatus.UNANSWERED]
+    for uq in unanswered_sqs:
+        domain_lims.append(
+            f"Açık araştırma boşluğu (incelenen kaynaklarda doğrudan kanıt bulunamadı): {uq}"
+            if tr else
+            f"Open research gap (no direct verified evidence in reviewed sources): {uq}"
+        )
+
+    # 4. Executive Summary (1 bütünlüklü paragraf: öz + temel bulgular + ana kısıt)
+    lead_sentences: list[str] = []
+    if short_answer.strip() and not is_guardrail_noise(short_answer):
+        lead_sentences.append(short_answer.strip())
+    elif ranked:
+        lead_sentences.extend(_ensure_inline_cites(f.statement, f.citation_ids) for f in ranked[:3])
+    else:
+        lead_sentences.append(
+            "İncelenen kaynaklarda araştırma sorusunu doğrudan doğrulayan yeterli kanıt bulunamamıştır."
+            if tr else
+            "Reviewed sources did not yield sufficient verified evidence to answer the research question directly."
+        )
+    if unanswered_sqs:
+        lead_sentences.append(
+            f"Bununla birlikte incelenen {len(used_sources)} kaynak kapsamında {len(unanswered_sqs)} alt boyutta doğrudan kanıt boşluğu devam etmektedir."
+            if tr else
+            f"However, within the {len(used_sources)} reviewed sources, {len(unanswered_sqs)} sub-dimension(s) remain without direct empirical coverage."
+        )
+    elif acad_sources and any(s.academic and s.academic.content_scope == "abstract_only" for s in acad_sources):
+        lead_sentences.append(
+            "Bulgular erişilebilir açık metinler ve akademik özetlerle sınırlı olup nedensel genelleme için tam metin birincil çalışmalar dikkate alınmalıdır."
+            if tr else
+            "Findings remain bounded to accessible texts and academic abstracts; full-text primary studies are required before causal generalization."
+        )
+    executive_summary = " ".join(lead_sentences).strip()
+
+    # 5. Conclusion Paragraph (tüm temaları toparlayan bütüncül kapanış paragrafı)
+    if ranked:
+        top_cites = list(dict.fromkeys(sid for f in ranked[:4] for sid in f.citation_ids))
+        cite_tail = " " + " ".join(f"[{sid}]" for sid in top_cites[:4]) if top_cites else ""
+        synth_points = " ".join(_ensure_inline_cites(f.statement, f.citation_ids) for f in ranked[:2])
+        if tr:
+            conclusion_paragraph = (
+                f"İncelenen {len(used_sources)} kaynağın ({len(acad_sources)} akademik, "
+                f"{sum(1 for s in used_sources if s.source_category == SourceCategory.WEB)} web) kanıt temelli sentezi "
+                f"bütüncül olarak değerlendirildiğinde; {synth_points} "
+            )
+            if conflicts:
+                conclusion_paragraph += (
+                    "Kaynaklar arasında gözlenen sayısal farklılıklar metodoloji ve ölçüm kapsamı farklarına işaret ettiğinden "
+                    "kesin tekil hüküm yerine karşılaştırmalı aralık olarak ele alınmalıdır. "
+                )
+            if unanswered_sqs:
+                conclusion_paragraph += (
+                    f"Mevcut kanıt tabanı temel mekanizmaları ortaya koymakla birlikte, doğrudan bulgu saptanamayan "
+                    f"{len(unanswered_sqs)} alt başlıkta ileri birincil araştırmalara ihtiyaç vardır{cite_tail}."
+                )
+            else:
+                conclusion_paragraph += (
+                    f"Elde edilen doğrulanmış bulgular araştırma sorusunun ana boyutlarını tutarlı biçimde desteklemekte, "
+                    f"ancak sonuçların yorumlanmasında taranan literatürün erişilebilir metin sınırları gözetilmelidir{cite_tail}."
+                )
+        else:
+            conclusion_paragraph = (
+                f"Taken together across {len(used_sources)} reviewed sources ({len(acad_sources)} academic, "
+                f"{sum(1 for s in used_sources if s.source_category == SourceCategory.WEB)} web), the verified evidence establishes key patterns: "
+                f"{synth_points} "
+            )
+            if conflicts:
+                conclusion_paragraph += (
+                    "Observed numerical divergences across independent sources point to scope and measurement differences "
+                    "and should be interpreted comparatively rather than collapsed into a single figure. "
+                )
+            if unanswered_sqs:
+                conclusion_paragraph += (
+                    f"While core mechanisms are supported, {len(unanswered_sqs)} sub-question dimension(s) lacked direct "
+                    f"empirical verification and warrant targeted primary investigation{cite_tail}."
+                )
+            else:
+                conclusion_paragraph += (
+                    f"Overall, the corroborated findings consistently address the primary dimensions of the research question "
+                    f"within the scope of accessible source texts{cite_tail}."
+                )
+    else:
+        conclusion_paragraph = executive_summary
+
+    return {
+        "executive_summary": executive_summary.strip(),
+        "key_finding_bullets": key_bullets,
+        "thematic_sections": thematic_sections,
+        "domain_limitations": domain_lims,
+        "conclusion_paragraph": conclusion_paragraph.strip(),
+    }
+
+
 class ExtractiveLiveLLMProvider:
     """EVREN kullanılamadığında gerçek Tavily web kaynaklarından çok turlu birebir alıntılı rapor üreten yerel motor."""
 
@@ -1014,8 +1354,10 @@ class ExtractiveLiveLLMProvider:
                         base += 4
                 if src is not None:
                     base += src.credibility_score * 2.0 + src.relevance_score * 1.5
-                    if src.source_type in high_trust_types:
-                        base += 0.6
+                    if src.source_type in high_trust_types or src.source_category == SourceCategory.ACADEMIC:
+                        base += 1.0
+                    if is_forum_or_qa_source(src.url):
+                        base -= 2.5
                 if q_lang == language:
                     base += 1.2
                 scored_pool.append((base, ch, src, s, q_lang))

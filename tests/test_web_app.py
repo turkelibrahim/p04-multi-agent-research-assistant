@@ -106,7 +106,14 @@ def test_web_app_full_lifecycle_validation_stream_export_and_delete(tmp_path, mo
     assert r_pdf.status_code == 200
     assert r_pdf.content.startswith(b"%PDF-")
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(r_pdf.content)).pages)
-    for heading in ("Özet", "Giriş", "Yöntem", "Bulgular", "Tartışma", "Sonuç", "Kaynakça"):
+    for heading in (
+        "Yönetici Özeti",
+        "Temel Bulgular",
+        "Giriş ve Araştırma Yöntemi",
+        "Sonuç",
+        "Kaynakça",
+        "Kanıt ve Doğrulama Günlüğü",
+    ):
         assert heading in pdf_text
     assert "Kısa Yanıt" not in pdf_text
 

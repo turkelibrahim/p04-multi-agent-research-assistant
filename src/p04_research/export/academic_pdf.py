@@ -12,7 +12,15 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
-from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import (
+    HRFlowable,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from p04_research.export.academic_report import build_sections
 from p04_research.export.markdown_export import clean_report_title
@@ -211,14 +219,25 @@ def render_academic_pdf_bytes(
     linked_claim = ParagraphStyle("LinkedClaim", parent=body_style, keepWithNext=True)
     linked_note = ParagraphStyle("LinkedNote", parent=note, keepWithNext=True)
     sections = build_sections(bundle, style, comparison)
-    for number, section in enumerate(sections, start=1):
-        heading = f'<font color="#174BA4">{number:02d}</font>   {escape(section.heading)}'
+    main_number = 0
+    for section in sections:
+        if section.key == "appendix":
+            story.append(PageBreak())
+            story.append(HRFlowable(width="100%", thickness=1, color=rule, spaceAfter=6))
+            heading = f'<font color="#174BA4">APPENDIX</font>   {escape(section.heading)}' if not tr else (
+                f'<font color="#174BA4">EK</font>   {escape(section.heading)}'
+            )
+        else:
+            main_number += 1
+            heading = f'<font color="#174BA4">{main_number:02d}</font>   {escape(section.heading)}'
         story.append(Paragraph(heading, heading_style))
         for paragraph in section.paragraphs:
             if paragraph.strip():
                 text = escape(paragraph)
-                if section.key == "abstract":
+                if section.key == "executive_summary" and paragraph.startswith(("Anahtar kavramlar:", "Keywords:")):
                     text = re.sub(r"^([^:]{1,22}:)", r"<b>\1</b>", text)
+                    story.append(Paragraph(text, meta_style))
+                    continue
                 story.append(Paragraph(text, body_style))
         if section.key == "references" and not section.bullets:
             story.append(
@@ -226,7 +245,7 @@ def render_academic_pdf_bytes(
             )
         if section.table:
             rows = [list(row) for row in section.table]
-            if section.key == "evidence":
+            if section.key in ("evidence", "appendix") and bundle.report:
                 for row, sq in zip(rows[1:], bundle.report.sub_questions):
                     row[0] = f"{sq.sq_id} · {sq.text}"
                     row[1] = (
@@ -265,7 +284,7 @@ def render_academic_pdf_bytes(
                         ]
                     )
                 )
-                story.extend([table, Spacer(1, 7)])
+                story.extend([table, Spacer(1, 9)])
             else:
                 # Seven-column comparison data is readable as labeled article entries on portrait A4.
                 for row_number, row in enumerate(rows[1:], start=1):
@@ -278,7 +297,7 @@ def render_academic_pdf_bytes(
         for item in section.bullets:
             if section.key == "references":
                 story.append(Paragraph(_reference_markup(item), reference_style))
-            elif section.key == "findings":
+            elif section.key in ("findings", "appendix"):
                 if " — " in item and item.endswith(("doğrulanmış bulgu)", "verified findings)")):
                     story.append(Paragraph(escape(item), question))
                     continue

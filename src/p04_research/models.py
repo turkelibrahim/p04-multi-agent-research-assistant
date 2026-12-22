@@ -347,15 +347,28 @@ class AgentRunSummary(BaseModel):
     sub_question_ids: list[str] = Field(default_factory=list)
     status: str = "completed"  # completed | failed | skipped
     sources_found: int = 0
+    sources_accepted: int | None = None
     search_calls: int = 0
     duration_ms: int = 0
     error: str | None = None
+
+
+class ThematicSection(BaseModel):
+    heading: str
+    paragraphs: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    claim_ids: list[str] = Field(default_factory=list)
 
 
 class FinalReport(BaseModel):
     title: str
     language: RunLanguage
     short_answer: str
+    executive_summary: str = ""
+    key_finding_bullets: list[str] = Field(default_factory=list)
+    thematic_sections: list[ThematicSection] = Field(default_factory=list)
+    domain_limitations: list[str] = Field(default_factory=list)
+    conclusion_paragraph: str = ""
     key_facts: list[SourcedFact] = Field(default_factory=list)
     timeline: list[TimelineEntry] = Field(default_factory=list)
     follow_up_questions: list[SourcedFact] = Field(default_factory=list)
@@ -533,10 +546,22 @@ class SubQuestionUpdateLLM(_LLMContract):
     status: SubQuestionStatus
 
 
+class ThematicSectionLLM(_LLMContract):
+    heading: str
+    paragraphs: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    claim_ids: list[str] = Field(default_factory=list)
+
+
 class DirectAnswerLLM(_LLMContract):
-    """Yerel modelin kısa yanıt sözleşmesi: 4K bağlamda tam rapor şeması yerine yalnızca yanıt metni."""
+    """Yerel modelin sıkıştırılmış rapor sentezi sözleşmesi (isteğe bağlı tematik alanlarla)."""
 
     short_answer: str
+    executive_summary: str = ""
+    key_finding_bullets: list[str] = Field(default_factory=list)
+    thematic_sections: list[ThematicSectionLLM] = Field(default_factory=list)
+    domain_limitations: list[str] = Field(default_factory=list)
+    conclusion_paragraph: str = ""
 
 
 class TranslatedStatementLLM(_LLMContract):
@@ -553,6 +578,11 @@ class TranslationOutput(_LLMContract):
 class ReporterSynthesisOutput(_LLMContract):
     title: str
     short_answer: str
+    executive_summary: str = ""
+    key_finding_bullets: list[str] = Field(default_factory=list)
+    thematic_sections: list[ThematicSectionLLM] = Field(default_factory=list)
+    domain_limitations: list[str] = Field(default_factory=list)
+    conclusion_paragraph: str = ""
     key_facts: list[SourcedFact] = Field(default_factory=list)
     timeline: list[TimelineEntry] = Field(default_factory=list)
     follow_up_questions: list[SourcedFact] = Field(default_factory=list)

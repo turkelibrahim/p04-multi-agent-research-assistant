@@ -31,6 +31,17 @@ from p04_research.models import (
 )
 from p04_research.verification_rules import normalize_whitespace_nfc, quote_matches_source
 
+_GUARDRAIL_GAP_NOISE_RE = re.compile(
+    r"(?:programatik\s+kanıt\s+denetimi|programmatic\s+(?:guardrail|check)|"
+    r"kayıtlı\s+kaynakta\s+birebir\s+ve\s+tam\s+alıntı\s+bulunamadı|"
+    r"no\s+complete\s+verbatim\s+quote\s+verified|"
+    r"denetçi\s+bu\s+iddia\s+için\s+karar\s+üretmedi|"
+    r"verifier\s+produced\s+no\s+decision|"
+    r"kesme\s+sınırında\s+yarım\s+kaldığı|"
+    r"truncation\s+boundary)",
+    re.IGNORECASE,
+)
+
 _STOP = {
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have", "been", "its",
     "bir", "ve", "ile", "için", "olan", "olarak", "bu", "da", "de", "ise", "gibi", "daha", "çok", "en",
@@ -280,12 +291,23 @@ def detect_research_gaps(
             add(("Alt soru yalnızca kısmen yanıtlanabildi: " if tr else "Sub-question only partially answered: ") + sq.text,
                 "insufficient_evidence", "weak", [sq.sq_id], question=sq.text)
     final = [v for v in verifications if v.is_final]
+    seen_missing: set[str] = set()
     for ver in final:
         if ver.verdict == VerdictStatus.INSUFFICIENT and ver.missing_info:
             info = ver.missing_info.strip().rstrip(".")
+            if not info or _GUARDRAIL_GAP_NOISE_RE.search(info) or _GUARDRAIL_GAP_NOISE_RE.search(ver.rationale or ""):
+                continue
+            key = info.lower()
+            if key in seen_missing:
+                continue
+            seen_missing.add(key)
+            q_cand = (
+                info if info.endswith("?")
+                else (f"{info} konusunda hangi birincil kanıtlar mevcut?" if tr
+                      else f"What primary evidence exists regarding {info}?")
+            )
             add(("Eksik kanıt: " if tr else "Missing evidence: ") + info, "insufficient_evidence", "weak",
-                question=(f"{info} konusunda hangi doğrudan kanıtlar mevcut?" if tr
-                          else f"What direct evidence exists regarding {info}?"))
+                question=q_cand)
     single = [s for s in statuses if s.status == "partially_supported"
               and any("tek bağımsız" in r or "single independent" in r for r in s.reasons)]
     if single:
