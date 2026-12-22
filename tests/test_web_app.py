@@ -396,3 +396,24 @@ def test_terms_acceptance_requires_explicit_confirmation_and_health_refresh(tmp_
                        json={"version": 1, "confirmed": True}).status_code == 403
     assert client.post("/api/llm/terms/accept", json={"version": 1, "confirmed": True}).json()["accepted"] is True
     assert calls["accept"] == [1]
+
+
+def test_academic_pdf_evidence_and_links(tmp_path):
+    client = TestClient(create_app(base_dir=tmp_path))
+    preset = client.get("/api/config").json()["presets"][0]
+    run = client.post("/api/research", json={
+        "mode": "demo", "question": preset["question_tr"], "preset_key": preset["key"],
+    }).json()
+    for style in ("apa", "ieee"):
+        response = client.get(f"/api/runs/{run['metadata']['run_id']}/export/pdf?style={style}")
+        reader = PdfReader(BytesIO(response.content))
+        pages = [page.extract_text() for page in reader.pages]
+        assert "KURGUSAL DEMO" in pages[0] and "İncelenen kaynak" in pages[0]
+        text = " ".join(pages)
+        assert "Kanıt alıntısı" in text and "Yanıtlandı" in text
+        assert "partially_answered" not in text
+        assert all(f"Sayfa {i} / {len(pages)}" in page for i, page in enumerate(pages, 1))
+        assert any(
+            annotation.get_object().get("/A", {}).get("/URI", "").startswith("https://")
+            for page in reader.pages for annotation in page.get("/Annots", [])
+        )
