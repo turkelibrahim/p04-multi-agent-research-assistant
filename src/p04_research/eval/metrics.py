@@ -27,8 +27,8 @@ class EvalRunRecord:
     search_calls: int
     sources_by_id: dict[str, str]  # source_id -> stored excerpt
     claims: list[EvalClaimItem] = field(default_factory=list)
-    collected_sources: int = 0
-    accessible_sources: int = 0
+    collected_sources: int | None = None
+    accessible_sources: int | None = None
     answered_sub_questions: int = 0
     total_sub_questions: int = 0
     total_tokens: int | None = None
@@ -143,8 +143,8 @@ def evaluate_method_runs(
     cost_sum: float | None = None
 
     for r in completed:
-        col_sources += r.collected_sources or len(r.sources_by_id)
-        acc_sources += r.accessible_sources or len(r.sources_by_id)
+        col_sources += len(r.sources_by_id) if r.collected_sources is None else r.collected_sources
+        acc_sources += len(r.sources_by_id) if r.accessible_sources is None else r.accessible_sources
         sq_ans += r.answered_sub_questions
         sq_tot += r.total_sub_questions
         if r.total_tokens is not None:

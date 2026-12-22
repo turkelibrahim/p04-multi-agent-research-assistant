@@ -5,6 +5,7 @@ from p04_research.eval.metrics import MethodMetrics, evaluate_method_runs
 
 
 def __getattr__(name: str):
+    # CLI çalıştırıldığında runner modülünün iki kez yüklenmesini önle.
     if name == "run_benchmark":
         from p04_research.eval.runner import run_benchmark
 

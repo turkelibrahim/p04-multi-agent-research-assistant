@@ -79,3 +79,25 @@ def test_k11_excludes_failed_runs_and_handles_human_scores(tmp_path):
     _, multi_scored, _ = run_benchmark(mode="offline", output_dir=tmp_path / "eval_scored", human_scores_path=scores_file)
     assert multi_scored.human_scored_count == 2
     assert "50.0% (1/2)" == multi_scored.human_support_rate
+
+
+def test_explicit_zero_accessible_sources_is_preserved():
+    run = EvalRunRecord(
+        case_id="Q01", method="multi_agent", status="completed", duration_ms=1,
+        model_calls=1, search_calls=1, sources_by_id={"S1": ""}, accessible_sources=0,
+    )
+    metrics = evaluate_method_runs("multi_agent", [run])
+    assert metrics.total_collected_sources == 1
+    assert metrics.total_accessible_sources == 0
+
+
+def test_invalid_human_scores_cannot_inflate_results(tmp_path):
+    import pytest
+
+    path = tmp_path / "scores.json"
+    with pytest.raises(FileNotFoundError):
+        run_benchmark(human_scores_path=path)
+    for invalid in [{"multi_agent:Q01:C1": "false"}, [], {"x": 1}]:
+        path.write_text(json.dumps(invalid), encoding="utf-8")
+        with pytest.raises(ValueError, match="true, false"):
+            run_benchmark(human_scores_path=path)

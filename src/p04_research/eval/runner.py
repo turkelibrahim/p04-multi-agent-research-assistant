@@ -131,6 +131,8 @@ def _render_summary_markdown(
         f"| Toplam Token | {single_m.total_tokens_reported if single_m.total_tokens_reported is not None else 'Ölçülmedi'} | {multi_m.total_tokens_reported if multi_m.total_tokens_reported is not None else 'Ölçülmedi'} |",
         "",
     ]
+    if mode == "offline":
+        lines.insert(5, "- **Simülasyon sınırı** — Sabit senaryolar ve önceden belirlenmiş yanıtlar kullanılır. Tek ajan bazı etiketlerde alıntıyı boş bırakır. Oranlar canlı model başarısını veya iddiaların doğruluğunu ölçmez.")
     return "\n".join(lines)
 
 
@@ -189,10 +191,13 @@ def run_benchmark(
     else:
         cases = [c for c in BENCHMARK_CASES if not case_ids or c.case_id in case_ids]
     human_scores: dict[str, bool] = {}
-    if human_scores_path and human_scores_path.exists():
+    if human_scores_path is not None:
         raw_scores = json.loads(human_scores_path.read_text(encoding="utf-8"))
-        if isinstance(raw_scores, dict):
-            human_scores = {str(k): bool(v) for k, v in raw_scores.items() if v is not None}
+        if not isinstance(raw_scores, dict) or any(
+            value is not None and not isinstance(value, bool) for value in raw_scores.values()
+        ):
+            raise ValueError("İnsan puanları true, false veya null içeren bir JSON nesnesi olmalıdır.")
+        human_scores = {k: v for k, v in raw_scores.items() if v is not None}
 
     single_runs: list[EvalRunRecord] = []
     multi_runs: list[EvalRunRecord] = []

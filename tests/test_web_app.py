@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -15,10 +19,17 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app import create_app  # noqa: E402
+# app.py başlangıçta SQLite şemasını hazırlar. Kişisel geçmişi açma.
+with TemporaryDirectory() as db_dir, patch.dict(os.environ, P04_DB_PATH=str(Path(db_dir) / "boot.db")):
+    from app import create_app
 
 from p04_research.db.repository import ResearchRepository  # noqa: E402
 from p04_research.providers.mock_demo import DEMO_PRESETS  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolate_database(monkeypatch):
+    monkeypatch.delenv("P04_DB_PATH", raising=False)
 
 
 def test_web_app_full_lifecycle_validation_stream_export_and_delete(tmp_path, monkeypatch):
@@ -105,11 +116,11 @@ def test_web_app_full_lifecycle_validation_stream_export_and_delete(tmp_path, mo
     assert repo.list_runs() == []
 
 
-def test_app_cold_import_has_no_circular_import():
-    import os
+def test_app_cold_import_has_no_circular_import(tmp_path):
     import subprocess
 
     env = os.environ.copy()
+    env["P04_DB_PATH"] = str(tmp_path / "import.db")
     env["PYTHONPATH"] = str(ROOT_DIR / "src")
     res = subprocess.run(
         [sys.executable, "-c", "import app; assert app.app is not None"],
@@ -417,3 +428,24 @@ def test_academic_pdf_evidence_and_links(tmp_path):
             annotation.get_object().get("/A", {}).get("/URI", "").startswith("https://")
             for page in reader.pages for annotation in page.get("/Annots", [])
         )
+
+
+@pytest.mark.parametrize("preset", DEMO_PRESETS, ids=lambda preset: preset.key)
+@pytest.mark.parametrize("language", ["tr", "en"])
+@pytest.mark.parametrize("depth", ["fast", "standard"])
+def test_demo_matrix_and_exports(tmp_path, preset, language, depth):
+    with TestClient(create_app(base_dir=tmp_path)) as client:
+        question = getattr(preset, f"default_question_{language}")
+        result = client.post("/api/research", json={
+            "question": question, "mode": "demo", "preset_key": preset.key,
+            "language": language, "depth": depth,
+        }).raise_for_status().json()
+        meta = result["metadata"]
+        assert result["persisted"] and meta["status"] == "completed"
+        assert (meta["language"], meta["depth"]) == (language, depth)
+        assert (meta["source_count"] == 0) == (preset.key == "zero_results")
+        path = f"/api/runs/{meta['run_id']}/export/"
+        assert client.get(path + "json").raise_for_status().json()
+        assert client.get(path + "md").raise_for_status().text.strip()
+        pdf = PdfReader(BytesIO(client.get(path + "pdf").raise_for_status().content))
+        assert pdf.pages and all(page.extract_text().strip() for page in pdf.pages)
