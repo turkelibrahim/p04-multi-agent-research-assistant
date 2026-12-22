@@ -444,9 +444,9 @@ document.addEventListener("click", event => {
 });
 
 const agents = [
-  ["planner","Planlayıcı","Planner"], ["researcher","Araştırmacı","Researcher"],
-  ["analyst","Analist","Analyst"], ["verifier","Denetçi","Verifier"],
-  ["reporter","Raportör","Reporter"], ["quality_gate","Kalite denetimi","Quality gate"],
+  ["planner","Planlayıcı","Planner","📋"], ["researcher","Araştırmacı","Researcher","🔎"],
+  ["analyst","Analist","Analyst","📊"], ["verifier","Denetçi","Verifier","🔬"],
+  ["reporter","Raportör","Reporter","📝"], ["quality_gate","Kalite denetimi","Quality gate","🛡️"],
 ];
 const eventStatus = (status) => ({
   start: tr("Çalışıyor","Running"), finish: tr("Tamamlandı","Complete"), error: tr("Hata","Error"),
@@ -477,12 +477,16 @@ function showProgress(job) {
     <div class="card row between"><span>${tr("Model çağrıları","Model calls")}: ${modelCalls} · ${tr("Arama","Searches")}: ${searches} · <span id="elapsed"></span></span>
     ${active && job.run_id ? `<button data-stop="${h(job.run_id)}" ${job.status === "stopping" ? "disabled" : ""}>${job.status === "stopping" ? tr("Durduruluyor…","Stopping…") : tr("Durdur","Stop")}</button>` : ""}</div>
     <div class="split"><section class="card"><h2>${tr("Ajan adımları","Agent steps")}</h2>
-    <ol>${agents.map(([key,t,e]) => {
+    <ol class="agent-steps">${agents.map(([key,t,e,icon]) => {
       const step = events.filter(x => x.node_name === key && x.status !== "info").at(-1);
       // Durdurulan koşumda yarıda kalan adım "Çalışıyor" olarak kalmasın
       const label = !active && step?.status === "start" ? tr("Yarıda kaldı","Interrupted") : eventStatus(step?.status);
-      return `<li><strong>${tr(t,e)}</strong> ${tag(label, step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : "")}
-      ${step ? `<p><small>${h(step.message)} · ${step.duration_ms} ms ${step.summary ? " · " + h(step.summary) : ""}</small></p>` : ""}</li>`;
+      const running = active && step?.status === "start";
+      const tone = step?.status === "error" ? "bad" : step?.status === "finish" ? "good" : running ? "" : "pending";
+      return `<li ${running ? 'aria-current="step"' : ""}>
+        <span class="agent-icon" aria-hidden="true">${icon}</span>
+        <div class="agent-info"><div class="agent-heading"><strong>${tr(t,e)}</strong>${tag(label,tone)}</div>
+        ${step ? `<small>${h(step.message)}${step.duration_ms > 0 ? " · " + step.duration_ms + " ms" : ""}${step.summary ? " · " + h(step.summary) : ""}</small>` : ""}</div></li>`;
     }).join("")}</ol></section>
     <section class="card"><h2>${tr("Canlı günlük","Live log")}</h2><ol class="activity" aria-label="${tr("Araştırma olayları","Research events")}">
     ${events.slice(-40).reverse().map(e => `<li>${h(e.node_label)} · ${h(e.message)} ${e.summary ? " · " + h(reasonLabel(e.summary)) : ""}</li>`).join("")}</ol></section></div>`;

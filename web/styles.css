@@ -155,3 +155,14 @@ meter { width:4rem; accent-color:var(--blue); }
 .chat-user { background:var(--background); }
 #chat-form textarea { min-height:4rem; }
 @media (max-width:767px) { .export-menu > div { left:0; right:auto; } }
+
+.agent-steps { list-style:none; padding:0; margin:0; }
+.agent-steps li { display:flex; gap:.8rem; align-items:flex-start; padding:.8rem .6rem; }
+.agent-steps li + li { border-top:1px solid var(--line); }
+.agent-steps [aria-current="step"] { background:#f2f7ff; border-radius:.65rem; box-shadow:inset 3px 0 var(--blue); }
+.agent-icon { display:grid; place-items:center; width:2.35rem; height:2.35rem; flex:none; background:var(--background); border-radius:.7rem; font-size:1.3rem; }
+.agent-steps [aria-current="step"] .agent-icon { background:var(--paper); }
+.agent-info { flex:1; min-width:0; overflow-wrap:anywhere; }
+.agent-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.3rem; min-height:2.35rem; }
+.agent-info small { display:block; margin-top:.2rem; line-height:1.5; }
+.agent-steps .pending { color:var(--muted); background:var(--background); }
