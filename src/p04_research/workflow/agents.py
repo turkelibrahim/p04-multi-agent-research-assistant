@@ -5,7 +5,6 @@ Ajanlar
 - academic: arXiv + Semantic Scholar + Crossref
 - technical: teknik belge / spesifikasyon / kıyaslama odaklı web araması
 - evidence: nicel veri, istatistik ve ampirik bulgu odaklı arama (akademik modda akademik API'ler)
-- documents: kullanıcının yüklediği PDF'lerde anlamsal arama (RAG)
 
 Planner hangi ajanların çalışacağını araştırma moduna, soru içeriğine, LLM planlayıcının önerdiği
 ``assigned_agents`` alanına ve kullanıcının açık seçimine göre belirler. Ajanlar arama aşamasında paralel
@@ -26,15 +25,15 @@ from p04_research.providers.base import ProviderError, SearchProvider, SearchRes
 from p04_research.verification_rules import normalize_whitespace_nfc
 from p04_research.workflow.query_quality import QueryAnchor
 
-AGENT_ORDER = ("web", "academic", "technical", "evidence", "documents")
+AGENT_ORDER = ("web", "academic", "technical", "evidence")
 AGENT_LABELS = {
     "tr": {
         "web": "Web Araştırmacısı", "academic": "Akademik Araştırmacı", "technical": "Teknik Araştırmacı",
-        "evidence": "Kanıt Araştırmacısı", "documents": "Belge Araştırmacısı (RAG)",
+        "evidence": "Kanıt Araştırmacısı",
     },
     "en": {
         "web": "Web Researcher", "academic": "Academic Researcher", "technical": "Technical Researcher",
-        "evidence": "Evidence Researcher", "documents": "Document Researcher (RAG)",
+        "evidence": "Evidence Researcher",
     },
 }
 
@@ -81,13 +80,10 @@ def select_agents(
     sub_questions: list[SubQuestion],
     research_mode: str,
     requested: list[str] | None = None,
-    has_documents: bool = False,
 ) -> list[str]:
     """Araştırma konusuna ve moduna göre çalışacak ajanları dinamik seçer."""
     if requested:
         chosen = [a for a in AGENT_ORDER if a in requested]
-        if "documents" in chosen and not has_documents:
-            chosen.remove("documents")
         if research_mode == "web" and "academic" in chosen and "academic" not in requested:
             chosen.remove("academic")
         return chosen or ["web" if research_mode != "academic" else "academic"]
@@ -103,8 +99,6 @@ def select_agents(
         agents.append("technical")
     if _EVIDENCE_RE.search(text) or "evidence" in hinted:
         agents.append("evidence")
-    if has_documents:
-        agents.append("documents")
     return [a for a in AGENT_ORDER if a in agents]
 
 
@@ -124,16 +118,13 @@ def _agent_fit(agent: str, sq: SubQuestion) -> int:
 def assign_sub_questions(agents: list[str], sub_questions: list[SubQuestion]) -> dict[str, list[str]]:
     """Her alt soruyu en uygun ajana verir; eşitlikte yükü en az olan ajan seçilir.
 
-    'documents' ajanı yüklenen belgelerde tüm alt soruları arar (belge bağlamı her soruya ilgili olabilir).
     """
     assignment: dict[str, list[str]] = {a: [] for a in agents}
-    searchers = [a for a in agents if a != "documents"]
+    searchers = agents
     for sq in sub_questions:
         if searchers:
             best = max(searchers, key=lambda a: (_agent_fit(a, sq), -len(assignment[a]), -searchers.index(a)))
             assignment[best].append(sq.sq_id)
-        if "documents" in assignment:
-            assignment["documents"].append(sq.sq_id)
     # Hiç alt soru almayan arama ajanına en az yüklü ajanın son alt sorusu paylaştırılır
     for agent in searchers:
         if not assignment[agent] and sub_questions:
@@ -189,8 +180,8 @@ def build_agent_tasks(
             candidates[agent] = list(initial_queries) or [question[:180]]
             continue
         own = [_query_for(sq_by_id[sid], anchor=anchor) for sid in assignment.get(agent, []) if sid in sq_by_id]
-        if agent in ("web", "academic", "documents"):
-            own = [*initial_queries, *own] if agent == agents[0] or agent == "documents" else [*own, *initial_queries]
+        if agent in ("web", "academic"):
+            own = [*initial_queries, *own] if agent == agents[0] else [*own, *initial_queries]
         if agent == "academic" and anchor is not None and language != "en":
             # Akademik API'ler Türkçe çekimli sorguları eşleştiremiyor; sorudaki İngilizce terimler önce aranır
             english = anchor.english_terms_query()
@@ -211,8 +202,6 @@ def build_agent_tasks(
         for agent in agents:
             if remaining <= 0:
                 break
-            if agent == "documents":
-                continue
             pool = candidates[agent]
             while cursor[agent] < len(pool):
                 query = pool[cursor[agent]]
@@ -225,9 +214,6 @@ def build_agent_tasks(
                 remaining -= 1
                 progressed = True
                 break
-    if "documents" in agents and not tasks["documents"].queries:
-        # Belge ajanı bütçe dışıdır: kendi sorgularını her durumda alır
-        tasks["documents"].queries = list(dict.fromkeys(candidates["documents"]))[:4]
     for agent in agents:
         if not tasks[agent].queries:
             skipped.append(agent)

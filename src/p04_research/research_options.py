@@ -27,7 +27,7 @@ def matches_domain(url: str, domains: list[str]) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in domains)
 
 
-RESEARCH_AGENTS = ("web", "academic", "technical", "evidence", "documents")
+RESEARCH_AGENTS = ("web", "academic", "technical", "evidence")
 
 
 def normalize_public_url(value: str) -> str:
@@ -62,10 +62,8 @@ class ResearchOptions(BaseModel):
     # İnsan-döngüde kaynak denetimi: hariç tutulacak URL'ler ve dahil edilecek DOI'ler
     excluded_urls: list[str] = Field(default_factory=list, max_length=100)
     included_dois: list[str] = Field(default_factory=list, max_length=30)
-    # Araştırmaya katılacak yüklenmiş PDF belgeleri (RAG)
-    document_ids: list[str] = Field(default_factory=list, max_length=50)
     # Boşsa Planner ajanları otomatik seçer
-    agents: list[Literal["web", "academic", "technical", "evidence", "documents"]] = Field(default_factory=list, max_length=5)
+    agents: list[Literal["web", "academic", "technical", "evidence"]] = Field(default_factory=list, max_length=4)
 
     @field_validator("excluded_urls")
     @classmethod
@@ -84,16 +82,6 @@ class ResearchOptions(BaseModel):
                 raise ValueError("Invalid DOI")
             cleaned.append(doi)
         return list(dict.fromkeys(cleaned))
-
-    @field_validator("document_ids")
-    @classmethod
-    def validate_document_ids(cls, values: list[str]) -> list[str]:
-        import re
-
-        for value in values:
-            if not re.fullmatch(r"doc_[a-f0-9]{8,40}", value):
-                raise ValueError("Invalid document id")
-        return list(dict.fromkeys(values))
 
     @field_validator("excluded_domains")
     @classmethod

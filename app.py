@@ -26,7 +26,7 @@ _SRC_DIR = _ROOT_DIR / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError, model_validator  # noqa: E402
@@ -135,12 +135,6 @@ class PlanPreviewRequest(BaseModel):
     llm_provider: Literal["evren", "local_llm"] | None = None
     preset_key: str | None = None
     options: ResearchOptions = ResearchOptions()
-
-class DocumentQuestion(BaseModel):
-    question: str = Field(min_length=3, max_length=1000)
-    document_ids: list[str] = Field(min_length=1, max_length=20)
-    language: Literal["tr", "en"] = "tr"
-    llm_provider: Literal["evren", "local_llm"] | None = None
 
 class ComparisonRequest(BaseModel):
     llm_provider: Literal["evren", "local_llm"] | None = None
@@ -662,7 +656,6 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "llm_provider": "EVREN" if config.llm_provider == "evren" else "Local LLM",
             "academic_sources": list(config.academic_sources),
             "has_semantic_scholar_key": bool(config.semantic_scholar_api_key),
-            "embedding_model": config.embedding_model,
             "presets": [
                 {
                     "key": p.key,
@@ -684,8 +677,6 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
             "tavily_key_mask": "••••••••" if config.has_tavily_key() else None,
             "semantic_scholar_key_mask": "••••••••" if config.semantic_scholar_api_key else None,
             "academic_sources": list(config.academic_sources),
-            "embedding_model": config.embedding_model,
-            "max_upload_mb": config.max_upload_mb,
             "concurrency": {"search": config.search_concurrency, "evren": config.evren_concurrency,
                             "local_llm": config.local_llm_concurrency},
             "database_bytes": repo.db_path.stat().st_size,
@@ -1071,7 +1062,6 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
 
     # ======================= v7: Akademik platform uç noktaları =======================
 
-    from fastapi.concurrency import run_in_threadpool
 
     from p04_research.analysis.followup_chat import chat_turn
     from p04_research.analysis.paper_comparison import (
@@ -1082,11 +1072,6 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
     from p04_research.eval.service import human_eval_summary, run_and_store
     from p04_research.export.academic_report import render_academic_markdown, render_docx_bytes
     from p04_research.providers.academic_search import AcademicSearchProvider, normalize_doi
-    from p04_research.rag.pdf_ingest import PdfValidationError
-    from p04_research.rag.service import ask_documents, ingest_pdf
-    from p04_research.rag.store import DocumentStore
-
-    doc_store = DocumentStore(repo.db_path)
     eval_jobs: dict[str, dict[str, Any]] = {}
 
     def _same_origin(request: Request) -> None:
@@ -1146,78 +1131,6 @@ def create_app(base_dir: Path | None = None) -> FastAPI:
                     "error": redact_secrets(exc.message, config.known_secrets())}
         return {"doi": norm, "syntax_valid": True, "resolved": paper is not None,
                 "metadata": paper.to_metadata().model_dump() if paper else None}
-
-    # --- PDF yükleme ve RAG ---
-    def _ocr_availability() -> dict[str, Any]:
-        from p04_research.rag.ocr import ocr_status
-
-        ok, engine, reason = ocr_status()
-        return {"available": ok, "engine": engine, "reason": reason, "max_pages": config.ocr_max_pages}
-
-    @api.post("/api/documents")
-    async def upload_documents(request: Request, files: list[UploadFile] = File(...),
-                               ocr: str = Form("0")) -> dict[str, Any]:
-        _same_origin(request)
-        use_ocr = str(ocr).strip().lower() in ("1", "true", "on", "yes")
-        if len(files) > 10:
-            raise HTTPException(status_code=400, detail="En fazla 10 dosya. / At most 10 files.")
-        limit = config.max_upload_mb * 1024 * 1024
-        results = []
-        for upload in files:
-            name = Path(upload.filename or "document.pdf").name[:200]
-            data = await upload.read(limit + 1)
-            if len(data) > limit:
-                results.append({"filename": name, "error": "too_large",
-                                "message": f"Dosya {config.max_upload_mb} MB sınırını aşıyor."})
-                continue
-            if not name.lower().endswith(".pdf") and upload.content_type not in ("application/pdf", "application/x-pdf"):
-                results.append({"filename": name, "error": "not_pdf", "message": "Yalnızca PDF dosyaları kabul edilir."})
-                continue
-            try:
-                record, created = await run_in_threadpool(ingest_pdf, config, doc_store, name, data, use_ocr)
-                results.append({**record, "created": created})
-            except PdfValidationError as exc:
-                results.append({"filename": name, "error": exc.code, "message": exc.message})
-        return {"documents": results}
-
-    @api.get("/api/documents")
-    def list_documents() -> dict[str, Any]:
-        return {"documents": doc_store.list_documents(),
-                "embedding_model": config.embedding_model, "max_upload_mb": config.max_upload_mb,
-                "ocr": _ocr_availability()}
-
-    @api.get("/api/documents/{document_id}")
-    def get_document(document_id: str) -> dict[str, Any]:
-        doc = doc_store.get(document_id)
-        if doc is None:
-            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
-        return doc
-
-    @api.get("/api/documents/{document_id}/pages/{page}")
-    def document_page(document_id: str, page: int) -> dict[str, Any]:
-        doc = doc_store.get(document_id)
-        if doc is None:
-            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
-        chunks = doc_store.chunks([document_id], page=page)
-        ocr_conf = ((doc.get("ocr") or {}).get("pages") or {}).get(str(page))
-        return {"document": doc, "page": page, "readable": bool(chunks),
-                "ocr": ocr_conf is not None, "ocr_confidence": ocr_conf,
-                "chunks": [{"chunk_index": c.chunk_index, "text": c.text, "injection_flags": c.injection_flags}
-                           for c in chunks]}
-
-    @api.delete("/api/documents/{document_id}")
-    def delete_document(document_id: str, request: Request) -> dict[str, Any]:
-        _same_origin(request)
-        if not doc_store.delete(document_id):
-            raise HTTPException(status_code=404, detail="Belge bulunamadı. / Document not found.")
-        return {"deleted": True, "document_id": document_id}
-
-
-    @api.post("/api/documents/ask")
-    def ask_docs(body: DocumentQuestion, request: Request) -> dict[str, Any]:
-        _same_origin(request)
-        return ask_documents(_runtime_config(body.llm_provider), doc_store, body.question, body.document_ids,
-                             body.language, provider=body.llm_provider or config.llm_provider)
 
     # --- Makale karşılaştırma ---
 

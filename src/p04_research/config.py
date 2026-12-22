@@ -93,12 +93,6 @@ class AppConfig:
     search_concurrency: int = 3
     evren_concurrency: int = 2  # EVREN hesap başına eşzamanlı istek sınırı
     local_llm_concurrency: int = 1  # Tek GPU/CPU'da yerel model istekleri sıralı yürütülür
-    # RAG: yerel gömme modeli (Ollama) ve yükleme sınırları
-    embedding_model: str = "nomic-embed-text"
-    embedding_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL
-    max_upload_mb: int = 25
-    max_pdf_pages: int = 400
-    ocr_max_pages: int = 30  # İsteğe bağlı OCR yalnızca kullanıcı seçerse, en çok bu kadar sayfaya uygulanır
     db_path: Path = field(
         default_factory=lambda: _default_project_root() / "data" / "research_assistant.db"
     )
@@ -209,12 +203,6 @@ def load_config(
         search_concurrency=max(1, min(8, _parse_int(get_val("SEARCH_CONCURRENCY"), 3))),
         evren_concurrency=max(1, min(4, _parse_int(get_val("EVREN_CONCURRENCY"), 2))),
         local_llm_concurrency=max(1, min(4, _parse_int(get_val("LOCAL_LLM_CONCURRENCY"), 1))),
-        embedding_model=get_val("EMBEDDING_MODEL", "nomic-embed-text") or "nomic-embed-text",
-        embedding_base_url=(get_val("EMBEDDING_BASE_URL", None) or get_val("LOCAL_LLM_BASE_URL", DEFAULT_LOCAL_LLM_BASE_URL)
-                            or DEFAULT_LOCAL_LLM_BASE_URL).rstrip("/"),
-        max_upload_mb=max(1, min(100, _parse_int(get_val("MAX_UPLOAD_MB"), 25))),
-        max_pdf_pages=max(1, min(2000, _parse_int(get_val("MAX_PDF_PAGES"), 400))),
-        ocr_max_pages=max(1, min(200, _parse_int(get_val("OCR_MAX_PAGES"), 30))),
         db_path=db_candidate,
     )
 

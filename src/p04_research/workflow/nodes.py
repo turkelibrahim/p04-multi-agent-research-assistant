@@ -502,12 +502,12 @@ def make_nodes(
             else:
                 agents = select_agents(
                     state["question"], sub_questions, research_mode,
-                    requested=list(options.agents), has_documents=bool(options.document_ids),
+                    requested=list(options.agents),
                 )
                 if options.included_dois and "academic" not in agents:
                     agents.append("academic")
             family = {a: ("academic" if a == "academic" or (a == "evidence" and research_mode == "academic")
-                          else "documents" if a == "documents" else "web") for a in agents}
+                          else "web") for a in agents}
             total_budget = config.max_search_calls_for_depth(state["depth"])
             # Standart derinlikte koşullu 2. tur (takip araştırması) için bir arama ayrılır
             reserve = 1 if state["depth"] == "standard" and total_budget > 1 else 0
@@ -662,10 +662,8 @@ def make_nodes(
         remaining = max(0, max_searches - search_calls_used)
         trimmed: list[AgentTask] = []
         for task in tasks:
-            # Yerel belge araması (RAG) web arama bütçesini tüketmez
-            take = list(task.queries) if task.agent == "documents" else task.queries[: max(0, remaining)]
-            if task.agent != "documents":
-                remaining -= len(take)
+            take = task.queries[: max(0, remaining)]
+            remaining -= len(take)
             if take:
                 trimmed.append(AgentTask(agent=task.agent, queries=take, sub_question_ids=task.sub_question_ids))
             else:
@@ -1316,8 +1314,6 @@ def make_nodes(
         claim = next((c for c in state["claims"] if c.claim_id == ver.claim_id), None)
         src = next((x for x in state["sources"] if claim and x.source_id == claim.initial_source_id), None)
         follow_agent = (src.found_by_agent if src and src.found_by_agent in (state.get("active_agents") or []) else None)
-        if follow_agent == "documents":
-            follow_agent = next((a for a in state.get("active_agents") or [] if a != "documents"), None)
         return {
             "round_no": 2,
             "follow_up_agent": follow_agent,

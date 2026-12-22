@@ -6,7 +6,6 @@ EVREN canlı testi yalnızca EVREN_API_KEY tanımlıysa çalışır, aksi halde 
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import sqlite3
@@ -328,67 +327,7 @@ def test_keyless_semantic_scholar_429_opens_circuit_and_research_continues(_fast
     assert acad.CIRCUIT.remaining("semantic_scholar") > 0
 
 
-# --- 8. İsteğe bağlı yerel OCR ----------------------------------------------------------------
-
-
-def _scanned_pdf(lines: list[str]) -> bytes:
-    fitz = pytest.importorskip("fitz")
-    from PIL import Image, ImageDraw, ImageFont
-
-    try:
-        font = ImageFont.truetype("arial.ttf", 34)
-    except OSError:
-        font = ImageFont.load_default()
-    img = Image.new("RGB", (1240, 120 + 70 * len(lines)), "white")
-    draw = ImageDraw.Draw(img)
-    for i, line in enumerate(lines):
-        draw.text((60, 60 + i * 70), line, fill="black", font=font)
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    doc = fitz.open()
-    page = doc.new_page(width=595, height=842)
-    page.insert_image(fitz.Rect(20, 20, 575, 20 + 555 * img.height / img.width), stream=buf.getvalue())
-    doc.new_page(width=595, height=842).insert_text((72, 72), "This second page has a real text layer that is long enough.")
-    return doc.tobytes()
-
-
-_OCR_LINES = ["Annual Report 2024", "Solar capacity reached 1250 megawatts in 2024.",
-              "Wind capacity grew by 18 percent compared to 2023.", "The project budget was 42 million euros."]
-
-
-def test_scanned_page_without_ocr_is_reported_not_invented():
-    from p04_research.rag.pdf_ingest import extract_pdf
-
-    pdf = extract_pdf(_scanned_pdf(_OCR_LINES))
-    assert pdf.empty_pages == [1] and [n for n, _ in pdf.pages] == [2] and pdf.ocr == {}
-    assert any("OCR seçilmedi" in w for w in pdf.warnings)
-
-
-def test_optional_ocr_recovers_scanned_page_with_accuracy_warnings():
-    from p04_research.rag.ocr import ocr_status
-    from p04_research.rag.pdf_ingest import extract_pdf
-
-    if not ocr_status()[0]:
-        pytest.skip("rapidocr_onnxruntime kurulu değil")
-    pdf = extract_pdf(_scanned_pdf(_OCR_LINES), ocr=True)
-    assert pdf.empty_pages == []
-    text = dict(pdf.pages)[1]
-    for line in _OCR_LINES:
-        assert line in text, (line, text)
-    assert set(pdf.ocr["pages"]) == {"1"} and 0 < pdf.ocr["pages"]["1"] <= 1
-    assert any("OCR metni hata içerebilir" in w for w in pdf.warnings)
-
-
-def test_ocr_unavailable_keeps_page_empty_with_warning(monkeypatch):
-    from p04_research.rag import ocr as ocr_mod
-    from p04_research.rag.pdf_ingest import extract_pdf
-
-    monkeypatch.setattr(ocr_mod, "ocr_status", lambda: (False, "rapidocr", "kurulu değil"))
-    pdf = extract_pdf(_scanned_pdf(_OCR_LINES), ocr=True)
-    assert pdf.empty_pages == [1] and pdf.ocr["available"] is False
-    assert any("OCR istendi ancak kullanılamıyor" in w for w in pdf.warnings)
-
-
+# Önceki sürümlerin yerel verilerini silmeden şema uyumluluğunu koru.
 def test_schema_v8_adds_ocr_column_without_losing_documents(tmp_path):
     from p04_research.db.schema import CURRENT_SCHEMA_VERSION, init_db
 
@@ -399,29 +338,6 @@ def test_schema_v8_adds_ocr_column_without_losing_documents(tmp_path):
         assert "ocr_json" in cols
         assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == CURRENT_SCHEMA_VERSION == 8
     init_db(db)  # idempotent
-
-
-def test_upload_endpoint_accepts_ocr_flag(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from p04_research.rag.ocr import ocr_status
-
-    monkeypatch.setenv("P04_DB_PATH", str(tmp_path / "web.db"))
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://127.0.0.1:9/v1")  # gömme sunucusu yok -> sözcüksel yedek
-    import app as app_module
-
-    client = TestClient(app_module.create_app(base_dir=tmp_path))
-    listing = client.get("/api/documents").json()
-    assert "ocr" in listing and "available" in listing["ocr"]
-    data = _scanned_pdf(_OCR_LINES)
-    headers = {"Origin": "http://testserver"}
-    plain = client.post("/api/documents", files={"files": ("scan.pdf", data, "application/pdf")},
-                        data={"ocr": "0"}, headers=headers).json()["documents"][0]
-    assert plain["empty_pages"] == [1] and plain["ocr"] == {}
-    if not ocr_status()[0]:
-        return
-    page = client.get(f"/api/documents/{plain['document_id']}/pages/1").json()
-    assert page["readable"] is False and page["ocr"] is False
 
 
 # --- 11. İstem enjeksiyonu: farklı saldırı biçimleri ---------------------------------------------
@@ -600,7 +516,7 @@ def test_run_benchmark_local_model_override_does_not_mutate_config(monkeypatch):
 
 
 def test_bm25_matches_ocr_ascii_spelling():
-    from p04_research.rag.embeddings import bm25_scores
+    from p04_research.analysis.ranking import bm25_scores
 
     scores = bm25_scores("güneş kapasitesi", ["Gunes kapasitesi 2024 yilinda 1250 megavata ulasti",
                                                "Ruzgar uretimi artti"])
@@ -822,35 +738,6 @@ def test_conflict_requires_shared_topic_in_both_quotes():
     pairs = find_cross_source_conflicts(claims, [_supported(c.claim_id) for c in claims], sources)
     assert ("C1", "C4") in pairs
     assert not any("C2" in p for p in pairs)
-
-
-def test_ocr_merge_drops_fragment_inside_primary_line():
-    """Canlı OCR: 300 DPI geçişi '275 MW' satırını bölüp '/ to 2' parçası üretti; birincil satırın içinde kalır."""
-    from p04_research.rag.ocr import _merge_items, _ordered_text
-
-    primary = [(67.7, 48.6, 16.9, "Scanned report: wind capacity grew to 275 MW in 2022.", 0.9, 410.0)]
-    extra = [(67.4, 48.2, 17.5, "Scanned report: wind capacity grew", 0.9, 265.0),
-             (70.1, 268.8, 11.0, "/ to 2", 0.8, 287.0),
-             (69.4, 289.9, 11.8, "275 MW in 2022.", 0.9, 400.0),
-             (98.3, 49.3, 16.6, "Yeni satir 12 GW", 0.9, 200.0)]
-    text, _, _ = _ordered_text(items=_merge_items(primary, extra))
-    assert text.splitlines() == ["Scanned report: wind capacity grew to 275 MW in 2022.", "Yeni satir 12 GW"]
-
-
-def test_ocr_reads_scanned_page_at_native_image_resolution():
-    fitz = pytest.importorskip("fitz")
-    from p04_research.rag.ocr import _native_image_dpi, _passes_for
-
-    src = fitz.open()
-    p = src.new_page()
-    p.insert_text((50, 80), "275 MW", fontsize=14)
-    scan = fitz.open()
-    sp = scan.new_page(width=p.rect.width, height=p.rect.height)
-    sp.insert_image(sp.rect, stream=p.get_pixmap(dpi=200).tobytes("png"))
-    assert abs(_native_image_dpi(scan[0]) - 200) <= 2
-    assert _passes_for(scan[0], (300, 200))[0] in range(198, 203)
-    assert _native_image_dpi(src[0]) is None  # metin sayfası: varsayılan geçişler
-    assert _passes_for(src[0], (300, 200)) == (300, 200)
 
 
 @pytest.mark.parametrize("title,expected", [
