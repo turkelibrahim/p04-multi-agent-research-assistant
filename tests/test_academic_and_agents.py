@@ -385,3 +385,113 @@ def test_one_failing_agent_does_not_stop_the_others(tmp_path):
     assert agents["academic"].status == "failed" and "rate limited" in agents["academic"].error
     assert agents["web"].status == "completed"
     assert bundle.metadata.error_message is None and bundle.claims
+
+
+def test_turkish_question_retains_english_arxiv_abstract_and_matches_methodology_counts(tmp_path):
+    """Türkçe soru + İngilizce arXiv makalesi 'off_topic' elenmemeli; Metodoloji ve Kaynakça ile tutarlı olmalı."""
+    from p04_research.export.academic_report import render_academic_markdown
+    from p04_research.verification_rules import (
+        evaluate_source_quality_and_relevance,
+        is_forum_or_qa_source,
+        source_quality_tier,
+    )
+
+    # Quora / Q&A kaynakları düşük öncelikli olmalı, akademik ve resmî kaynakların gerisinde kalmalı
+    assert is_forum_or_qa_source("https://www.quora.com/What-is-RAG-in-AI")
+    quora_eval = evaluate_source_quality_and_relevance(
+        url="https://www.quora.com/What-is-RAG-in-AI",
+        title="What is RAG in AI? - Quora",
+        publisher="quora.com",
+        content="RAG stands for retrieval augmented generation and people discuss it on forums.",
+        question="Retrieval augmented generation (RAG) halüsinasyon oranlarını nasıl etkiler?",
+    )
+    arxiv_eval = evaluate_source_quality_and_relevance(
+        url="https://arxiv.org/abs/2401.00001v1",
+        title="Retrieval Augmented Generation Reduces Hallucination",
+        publisher="arXiv",
+        content="We show that retrieval augmented generation reduces hallucination rates by 30 percent.",
+        question="Retrieval augmented generation (RAG) halüsinasyon oranlarını nasıl etkiler?",
+    )
+    assert quora_eval["credibility_score"] <= 0.32
+    assert arxiv_eval["credibility_score"] > quora_eval["credibility_score"]
+    assert source_quality_tier(arxiv_eval["source_type"], "https://arxiv.org/abs/2401.00001v1", True) < (
+        source_quality_tier(quora_eval["source_type"], "https://www.quora.com/What-is-RAG-in-AI", False)
+    )
+
+    class _TrHybridLLM(_HybridLLM):
+        def plan(self, question, language, depth, max_initial_queries):
+            return PlannerOutput(
+                plan_summary="RAG planı",
+                key_concepts=["retrieval augmented generation", "halüsinasyon"],
+                sub_questions=[
+                    PlannedSubQuestionLLM(
+                        sq_id="SQ1",
+                        text="RAG sistemleri halüsinasyon oranını nasıl değiştirmektedir?",
+                        scope_note="Halüsinasyon Azaltımı ve Mekanizma",
+                    ),
+                    PlannedSubQuestionLLM(
+                        sq_id="SQ2",
+                        text="Kurumsal uygulamalarda RAG benimsenmesi ne düzeydedir?",
+                        scope_note="Kurumsal Benimsenme",
+                    ),
+                ],
+                initial_queries=["RAG halüsinasyon azaltımı"],
+            ), UsageDelta(model_calls=1)
+
+    class _ArxivOnlyAcademic:
+        def search(self, query, max_results, depth):
+            paper = parse_arxiv_feed(ARXIV_XML)[0]
+            return SearchResponse(query=query, items=[paper_to_raw_item(paper)], api_requests=1)
+
+    class _TrWebWithQuora:
+        def search(self, query, max_results, depth):
+            return SearchResponse(query=query, items=[
+                RawSearchItem(
+                    url="https://www.quora.com/What-is-RAG",
+                    title="What is RAG? - Quora",
+                    publisher="quora.com",
+                    content="Some forum users think RAG helps with chatbots in various ways. " * 2,
+                    provider="tavily",
+                    language="en",
+                ),
+                RawSearchItem(
+                    url="https://www.trthaber.com/haber/bilim-teknoloji/rag-kullanimi-1.html",
+                    title="Kurumlarda RAG kullanımı artıyor - Son Dakika Haberleri",
+                    publisher="trthaber.com",
+                    content="Kurumlarda RAG kullanımı 2025 yılında yüzde 40 oranında artış gösterdi. " * 2,
+                    published_date="2025-04-10",
+                    provider="tavily",
+                    language="tr",
+                ),
+            ])
+
+    cfg = replace(_hybrid_config(tmp_path), max_results_per_query=2)
+    bundle, _, _ = execute_research_run(
+        "Yapay zekâda retrieval augmented generation (RAG) halüsinasyon oranlarını nasıl etkiler?",
+        language="tr",
+        depth="standard",
+        mode="live",
+        config=cfg,
+        llm_provider=_TrHybridLLM(),
+        search_provider=_TrWebWithQuora(),
+        agent_providers={"web": _TrWebWithQuora(), "academic": _ArxivOnlyAcademic()},
+    )
+    acad_srcs = [s for s in bundle.sources if s.source_category == SourceCategory.ACADEMIC]
+    assert len(acad_srcs) == 1 and acad_srcs[0].exclusion_reason is None
+    acad_agent = next(a for a in bundle.report.agent_summary if a.agent == "academic")
+    assert acad_agent.sources_found == 1 and acad_agent.sources_accepted == 1
+    # Akademik özet bulgulara ve kaynakçaya girmiş olmalı
+    cited_ids = {sid for f in bundle.report.supported_findings for sid in f.citation_ids}
+    assert acad_srcs[0].source_id in cited_ids
+
+    md_tr = render_academic_markdown(bundle, style="apa")
+    assert "0 akademik" not in md_tr
+    assert "1 akademik" in md_tr
+    assert "Lovelace, A., & Turing, A. (2024)" in md_tr
+    assert "(Lovelace & Turing, 2024)" in md_tr
+    # TRT Haber hem metin içinde hem Kaynakça'da aynı kanonik adla geçmeli ("Son Dakika Haberleri" uyumsuzluğu olmamalı)
+    if "trthaber.com" in md_tr:
+        assert "(TRT Haber, 2025)" in md_tr and "TRT Haber. (2025)." in md_tr
+        assert "(Son Dakika Haberleri" not in md_tr
+    main_part, sep, app_part = md_tr.partition("## Ek: Kanıt ve Doğrulama Günlüğü")
+    assert sep and "Kanıt alıntısı:" not in main_part and "Kanıt alıntısı:" in app_part

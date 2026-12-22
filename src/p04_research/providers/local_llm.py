@@ -19,6 +19,7 @@ from p04_research.models import (
     EvidenceChunk,
     EvidenceRole,
     ReporterSynthesisOutput,
+    SourceCategory,
     SourceRecord,
     SubQuestion,
     VerdictStatus,
@@ -33,6 +34,7 @@ from p04_research.verification_rules import (
     looks_turkish,
     normalize_whitespace_nfc,
     quote_prechecks_support,
+    source_quality_tier,
 )
 
 _LOCAL_MODEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
@@ -217,6 +219,11 @@ class LocalLLMProvider(EvrenLLMProvider):
                 c.round_no != round_no,
                 not bool(by_id[c.source_id].academic and
                          by_id[c.source_id].academic.doi in self.config.research_options.included_dois),
+                source_quality_tier(
+                    by_id[c.source_id].source_type,
+                    by_id[c.source_id].url,
+                    by_id[c.source_id].source_category == SourceCategory.ACADEMIC,
+                ),
                 -by_id[c.source_id].relevance_score,
                 -by_id[c.source_id].credibility_score,
                 c.chunk_id,
@@ -436,8 +443,8 @@ class LocalLLMProvider(EvrenLLMProvider):
     ) -> tuple[ReporterSynthesisOutput, UsageDelta]:
         """4K bağlam penceresi için sıkıştırılmış kanıt özetiyle rapor sentezi üretir."""
         system = (
-            "You are Node 5 (Reporter). Write a concise, strictly grounded short_answer (2-4 sentences).\n"
-            f"Write all prose in '{language}'.\n"
+            "You are Node 5 (Academic Report Synthesizer). Write a strictly grounded synthesis in "
+            f"'{language}'.\n"
             "Rules:\n"
             "- Only cite source IDs present in sources using [S#].\n"
             "- Never present 'insufficient' or 'contradicted' claims as facts.\n"
@@ -445,9 +452,11 @@ class LocalLLMProvider(EvrenLLMProvider):
             "- Use ONLY the claims given; never add background knowledge, numbers or dates.\n"
             "- If the question asks about something the claims do not cover (e.g. a future year), say so in the first sentence.\n"
             "- For 'conflicting' claims give both values with their sources; do not pick a winner.\n"
-            "- The FIRST sentence must answer the question directly. If the question's premise is wrong according "
+            "- The FIRST sentence of short_answer must answer the question directly. If the question's premise is wrong according "
             "to the claims, say so plainly (e.g. 'X is not the capital; the capital is Y').\n"
-            "- End EVERY sentence with the [S#] of the claim it uses; reuse the claim's own words and numbers."
+            "- End EVERY sentence in short_answer, executive_summary, key_finding_bullets, thematic_sections, and conclusion_paragraph "
+            "with the [S#] of the claim(s) it uses; reuse the claim's own words and numbers.\n"
+            "- Group supported claims into 2-3 descriptive thematic_sections headings (never write SQ1/C1 IDs in headings or prose)."
         )
         final_vers = {v.claim_id: v for v in verifications if v.is_final}
         compact_claims = []
@@ -487,7 +496,16 @@ class LocalLLMProvider(EvrenLLMProvider):
         # 4K bağlamda tam rapor şeması (anahtar olgular, zaman çizelgesi …) 3B modelde şemaya uymayan yanıtlara yol
         # açıyordu; yerel model yalnızca kısa yanıtı yazar, diğer rapor öğeleri kanıttan deterministik üretilir.
         answer, usage = self._parse_structured(system, payload, DirectAnswerLLM)
-        return ReporterSynthesisOutput(title="", short_answer=answer.short_answer), usage
+        return ReporterSynthesisOutput(
+            title="",
+            short_answer=answer.short_answer,
+            executive_summary=answer.executive_summary,
+            key_finding_bullets=answer.key_finding_bullets,
+            thematic_sections=answer.thematic_sections,
+            domain_limitations=answer.domain_limitations,
+            conclusion_paragraph=answer.conclusion_paragraph,
+            overall_assessment=answer.conclusion_paragraph,
+        ), usage
 
     def independent_inference_test(self, prompt: str) -> dict[str, Any]:
         """Senaryosuz (non-scripted) bağımsız yerel LLM çıkarım testi çalıştırır."""

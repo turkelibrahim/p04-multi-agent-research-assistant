@@ -195,20 +195,31 @@ def test_comparison_rule_based_and_llm_verification(tmp_path, monkeypatch):
     csv_text = client.get(f"/api/runs/{run_id}/comparison/export?format=csv").content.decode("utf-8-sig")
     assert "Hallucination in Retrieval Systems" in csv_text and "[unverified]" in csv_text
 
-    # Akademik rapor: APA ve IEEE, DOCX düzenlenebilir
+    # Akademik rapor: akıcı tematik yapı, Appendix doğrulama günlüğü, APA ve IEEE 1'e 1 atıf eşleşmesi
     md_apa = client.get(f"/api/runs/{run_id}/export/academic-md?style=apa").text
-    assert "## 1. Abstract" in md_apa and "Methodology" in md_apa and "Gödel, K. (2023)" in md_apa
-    assert "Comparative Analysis" in md_apa and "Research Gaps" in md_apa
-    assert "Evidence and Coverage Table" in md_apa and "Discussion" in md_apa
-    assert "not an original experiment" in md_apa
+    assert "## 1. Executive Summary" in md_apa and "Key Findings" in md_apa
+    assert "Introduction & Research Methodology" in md_apa and "Gödel, K. (2023)" in md_apa
+    assert "(Gödel, 2023)" in md_apa
+    assert "Comparative Analysis" in md_apa and "Limitations and Research Gaps" in md_apa
+    assert "Conclusion" in md_apa and "not an original experiment" in md_apa
+    # Ana metinde C1: / Evidence excerpt: bulunmaz; Appendix altında korunur
+    main_body, sep, appendix_body = md_apa.partition("## Appendix: Evidence & Verification Log")
+    assert sep == "## Appendix: Evidence & Verification Log"
+    assert "Evidence excerpt:" not in main_body and "C1:" not in main_body
+    assert "Evidence and Coverage Table" in appendix_body and "C1:" in appendix_body
+    assert "[S1]" not in md_apa and "[S2]" not in md_apa
+
     md_ieee = client.get(f"/api/runs/{run_id}/export/academic-md?style=ieee").text
     assert "[1]" in md_ieee and "doi: 10.5555/xyz" in md_ieee
+    pdf_bytes = client.get(f"/api/runs/{run_id}/export/pdf?style=apa").content
+    assert pdf_bytes.startswith(b"%PDF-")
     from docx import Document
 
     docx_bytes = client.get(f"/api/runs/{run_id}/export/docx?style=ieee").content
     doc = Document(io.BytesIO(docx_bytes))
     headings = [p.text for p in doc.paragraphs if p.style.name.startswith("Heading")]
-    assert any("References" in h for h in headings) and doc.tables
+    assert any("References" in h for h in headings)
+    assert any("Appendix: Evidence & Verification Log" in h for h in headings) and doc.tables
 
 
 def test_followup_chat_grounded_history_and_research(tmp_path, monkeypatch):

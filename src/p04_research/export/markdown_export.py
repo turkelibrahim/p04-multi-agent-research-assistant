@@ -83,6 +83,14 @@ _PUBLISHER_BRAND_MAP: dict[str, str] = {
     "bandirma.edu.tr": "Bandırma Onyedi Eylül Üniv.",
     "mjer.inased.org": "MJER",
     "inased.org": "INASED",
+    "trthaber.com": "TRT Haber",
+    "aa.com.tr": "Anadolu Ajansı",
+    "bigpara.hurriyet.com.tr": "Bigpara",
+    "hurriyet.com.tr": "Hürriyet",
+    "resmigazete.gov.tr": "Resmî Gazete",
+    "epdk.gov.tr": "EPDK",
+    "tuik.gov.tr": "TÜİK",
+    "quora.com": "Quora",
 }
 
 _BRAND_TOKEN_CASING: dict[str, str] = {

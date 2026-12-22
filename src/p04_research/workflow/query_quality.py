@@ -16,6 +16,27 @@ _WORD_RE = re.compile(r"[\w'’-]+", re.UNICODE)
 _ACRONYM_RE = re.compile(r"^[A-ZÇĞİÖŞÜ]{2,8}s?$")
 # "Küçük dil modellerinin (SLM)" / "SLM (küçük dil modelleri)"
 _PAREN_RE = re.compile(r"([^()]{3,80}?)\s*\(\s*([^()]{2,80}?)\s*\)")
+_URL_IN_QUESTION_RE = re.compile(r"https?://([^\s/]+)(/[^\s?#]*)?(?:\?[^\s#]*)?(?:#[^\s]*)?", re.IGNORECASE)
+
+
+def _replace_urls_with_handles(text: str) -> str:
+    """Sorudaki ham URL'leri anlamlı varlık/kanal adına dönüştürür ('https://www.youtube.com/@OTOPARKCOM' → 'OTOPARKCOM youtube')."""
+    def _repl(match: re.Match) -> str:
+        host = (match.group(1) or "").lower().removeprefix("www.")
+        path = (match.group(2) or "").strip("/")
+        platform = host.split(".")[0] if host else ""
+        segments = [
+            seg.lstrip("@") for seg in path.split("/")
+            if seg and seg.lower() not in ("c", "channel", "user", "watch", "shorts", "reels", "p")
+        ]
+        handle = " ".join(segments[:2]).replace("-", " ").replace("_", " ").strip()
+        if handle and platform in ("youtube", "youtu", "instagram", "x", "twitter", "github", "linkedin", "tiktok"):
+            return f"{handle} {platform}"
+        if handle:
+            return f"{handle} {host}"
+        return host
+
+    return _URL_IN_QUESTION_RE.sub(_repl, text or "")
 _TR_ASCII = str.maketrans("çğıöşüâîûÇĞİÖŞÜÂÎÛ", "cgiosuaiuCGIOSUAIU")
 
 # Sorgudan atılacak görev/dolgu ifadeleri (arama motoruna anlam katmaz, konu dışı eşleşme üretir)
@@ -36,6 +57,8 @@ _GENERIC = (
     "goster", "belirle", "perform", "onund", "iliski", "relation", "arasind", "hangi", "which", "neden", "why",
     "kadar", "olan", "olarak", "icin", "gibi", "daha", "cok", "yakin", "farkl", "onem", "tarih", "veri", "data",
     "istatist", "statist", "yapmak", "sure", "zaman", "when", "where", "kim", "who", "kac", "many", "much",
+    "https", "http", "www", "com", "org", "net", "youtube", "youtub", "kanal", "channel", "video", "sahib", "sahip",
+    "uret", "cekiy",
 )
 _STOP = {"ve", "ile", "bir", "bu", "da", "de", "mi", "mı", "mu", "mü", "the", "and", "for", "with", "of", "in", "on"}
 
@@ -63,7 +86,7 @@ class QueryAnchor:
     """Bir araştırma sorusu için sorguları konuya bağlar."""
 
     def __init__(self, question: str, key_concepts: list[str] | None = None) -> None:
-        self.question = normalize_whitespace_nfc(question or "")
+        self.question = normalize_whitespace_nfc(_replace_urls_with_handles(question or ""))
         self.acronyms = self._acronym_map(self.question)
         q_words = _content_words(self.question)
         for acr, exp in self.acronyms.items():
@@ -84,10 +107,11 @@ class QueryAnchor:
 
     @staticmethod
     def _acronym_map(question: str) -> dict[str, str]:
+        lead_aux = {"how", "what", "why", "which", "where", "when", "does", "do", "did", "is", "are", "can", "could", "will", "should"}
         out: dict[str, str] = {}
         for left, inner in _PAREN_RE.findall(question):
             inner = inner.strip()
-            left_words = _WORD_RE.findall(left)
+            left_words = [w for w in _WORD_RE.findall(left) if w.lower() not in lead_aux]
             if _ACRONYM_RE.match(inner) and left_words:
                 # Kısaltmanın harf sayısı kadar soldaki sözcük (en az 2, en fazla 6)
                 n = max(2, min(6, len(inner.rstrip("s"))))
@@ -122,7 +146,7 @@ class QueryAnchor:
         return query
 
     def clean(self, query: str) -> str:
-        cleaned = _META_PHRASES.sub(" ", query or "")
+        cleaned = _META_PHRASES.sub(" ", _replace_urls_with_handles(query or ""))
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:-?")
         return cleaned or (query or "").strip()
 
@@ -158,7 +182,7 @@ def anchored_queries(question: str, queries: list[str], key_concepts: list[str] 
     anchor = QueryAnchor(question, key_concepts)
     fixed = [anchor.fix(q) for q in queries if q and q.strip()]
     fixed = list(dict.fromkeys(q for q in fixed if q))
-    topic = anchor.fix(extract_topic(question))
+    topic = anchor.fix(extract_topic(_replace_urls_with_handles(question)))
     # Sorunun kendisi (konusu) her zaman aranır: canlı koşuda 3B planlayıcı "istabul nerenin başkentidir" için
     # yalnızca "Türkiye'nin haritası" sorgusunu üretti ve asıl soru hiç aranmadı.
     if topic and not any(anchor.coverage(q) >= 0.8 for q in fixed):

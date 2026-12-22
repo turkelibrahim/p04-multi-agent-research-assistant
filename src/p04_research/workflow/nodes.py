@@ -33,16 +33,20 @@ from p04_research.models import (
     SourceType,
     SubQuestion,
     SubQuestionStatus,
+    ThematicSection,
     VerdictStatus,
     VerificationRecord,
     VerifiedClaimLLM,
     VerifierEvidenceLLM,
 )
-from p04_research.providers.academic_search import academic_source_on_topic
+from p04_research.providers.academic_search import academic_source_on_topic, topic_relevance
 from p04_research.providers.base import LLMProvider, ProviderError, SearchProvider, UsageDelta
 from p04_research.providers.live_extractive import (
     _build_academic_synthesis,
+    _extract_verbatim_sentences,
     _foreign_note,
+    build_structured_academic_narrative,
+    is_guardrail_noise,
     is_overview_question,
 )
 from p04_research.providers.mock_demo import clean_question_title
@@ -50,9 +54,11 @@ from p04_research.research_options import matches_domain
 from p04_research.security.prompt_guard import sanitize_untrusted_text
 from p04_research.verification_rules import (
     _claim_numbers,
+    _content_tokens,
     _fold_tr_ascii,
     anchor_quote,
     apply_cross_source_conflicts,
+    classify_source_type,
     compute_content_fingerprint,
     echoes_sub_question,
     enforce_verification_guardrails,
@@ -62,12 +68,14 @@ from p04_research.verification_rules import (
     is_question_statement,
     is_rector_identity_question,
     is_review_source,
+    is_speculative,
     localized_rationale,
     looks_turkish,
     normalize_url,
     normalize_whitespace_nfc,
     question_frame_leak,
     quote_as_statement,
+    source_quality_tier,
     statement_mirrors_quote,
     statement_prefix_coverage,
     truncate_source_text,
@@ -706,10 +714,34 @@ def make_nodes(
                 "academic": (".edu.tr", ".edu", ".ac.uk", "dergipark.org.tr"),
                 "balanced": (),
             }[options.source_priority]
-            candidates = sorted(resp.items, key=lambda item: (
-                not matches_domain(item.url, config.preferred_domains),
-                not item.publisher.lower().endswith(preferred),
-            ))
+            def _domain_priority(item) -> tuple:
+                return (
+                    not matches_domain(item.url, config.preferred_domains),
+                    not item.publisher.lower().endswith(preferred),
+                )
+
+            if len(resp.items) > config.max_results_per_query:
+                ranked_idx = sorted(
+                    range(len(resp.items)),
+                    key=lambda i: (
+                        *_domain_priority(resp.items[i]),
+                        source_quality_tier(
+                            resp.items[i].source_type or classify_source_type(
+                                resp.items[i].url, resp.items[i].title, resp.items[i].publisher,
+                                resp.items[i].content, author=resp.items[i].author,
+                                evidence_level=resp.items[i].evidence_level,
+                            ),
+                            resp.items[i].url,
+                            resp.items[i].source_category == "academic",
+                        ),
+                        i,
+                    ),
+                )[: config.max_results_per_query]
+                kept_set = set(ranked_idx)
+                selected_items = [resp.items[i] for i in range(len(resp.items)) if i in kept_set]
+                candidates = sorted(selected_items, key=_domain_priority)
+            else:
+                candidates = sorted(resp.items, key=_domain_priority)
             for item in candidates[: config.max_results_per_query]:
                 norm_url = normalize_url(item.url)
                 if not norm_url:
@@ -730,8 +762,24 @@ def make_nodes(
                     source_type=item.source_type,
                     is_accessible=item.is_accessible,
                 )
+                acad_title = item.academic.title if item.academic and item.academic.title else item.title
+                acad_abs = item.academic.abstract if item.academic and item.academic.abstract else clean_content
+                acad_on_topic = False
+                if item.source_category == "academic" and eval_info["is_accessible"]:
+                    acad_on_topic = academic_source_on_topic(state["question"], [query], acad_title, acad_abs)
+                    acad_rel = max(
+                        topic_relevance(query, acad_title, acad_abs),
+                        topic_relevance(state["question"], acad_title, acad_abs),
+                        0.45 if acad_on_topic else 0.0,
+                    )
+                    if acad_rel > eval_info["relevance_score"]:
+                        eval_info["relevance_score"] = round(acad_rel, 2)
+                        eval_info["relevance_assessment"] = (
+                            "Yüksek konu uygunluğu" if acad_rel >= 0.5 else "Akademik sorgu eşleşmesi"
+                        )
 
                 existing_src = url_to_source.get(norm_url)
+                had_chunk_before = existing_src is not None and any(ch.source_id == existing_src.source_id for ch in chunks)
                 if existing_src is None:
                     dup_of: str | None = None
                     academic_meta = item.academic
@@ -764,13 +812,10 @@ def make_nodes(
                             exclusion = "social_context_only"
                         elif not eval_info["is_accessible"]:
                             exclusion = "metadata_only" if item.source_category == "academic" else "inaccessible"
+                        elif item.source_category == "academic":
+                            if not explicit_doi and not acad_on_topic:
+                                exclusion = "off_topic"
                         elif eval_info["relevance_score"] == 0 and not is_doc and not explicit_doi:
-                            exclusion = "off_topic"
-                        elif item.source_category == "academic" and not explicit_doi and not academic_source_on_topic(
-                            state["question"], [query],
-                            (item.academic.title if item.academic and item.academic.title else item.title),
-                            (item.academic.abstract if item.academic and item.academic.abstract else clean_content),
-                        ):
                             exclusion = "off_topic"
                         elif is_overview_question(state["question"]) and is_review_source(item.url):
                             exclusion = "personal_reviews"
@@ -812,7 +857,31 @@ def make_nodes(
                         fp_to_source[fp] = src
                     new_sources_count += 1
                 else:
+                    if item.source_category == "academic" and existing_src.source_category != SourceCategory.ACADEMIC:
+                        upgraded_excl = (
+                            None if (existing_src.exclusion_reason == "off_topic" and acad_on_topic)
+                            else existing_src.exclusion_reason
+                        )
+                        upgraded = existing_src.model_copy(update={
+                            "source_category": SourceCategory.ACADEMIC,
+                            "academic": item.academic or existing_src.academic,
+                            "source_type": eval_info["source_type"],
+                            "author": existing_src.author or item.author,
+                            "published_date": existing_src.published_date or item.published_date,
+                            "credibility_score": max(existing_src.credibility_score, eval_info["credibility_score"]),
+                            "relevance_score": max(existing_src.relevance_score, eval_info["relevance_score"]),
+                            "exclusion_reason": upgraded_excl,
+                            "found_by_agent": agent,
+                        })
+                        idx = sources.index(existing_src)
+                        sources[idx] = upgraded
+                        url_to_source[norm_url] = upgraded
+                        existing_src = upgraded
                     src = existing_src
+                    if had_chunk_before:
+                        if src.source_id not in round_source_ids:
+                            round_source_ids.append(src.source_id)
+                        continue
 
                 if src.source_id not in round_source_ids:
                     round_source_ids.append(src.source_id)
@@ -902,12 +971,19 @@ def make_nodes(
             )
             if status == "failed":
                 failed_agents += 1
+            agent_srcs = [s for s in sources[before_sources:] if s.found_by_agent == result.agent]
+            upgraded_srcs = [s for s in sources[:before_sources] if s.found_by_agent == result.agent]
+            all_agent_srcs = [*agent_srcs, *upgraded_srcs]
+            accepted_agent_count = sum(
+                1 for s in all_agent_srcs if not s.exclusion_reason and not s.duplicate_of_source_id
+            )
             agent_summary.append(AgentRunSummary(
                 agent=result.agent,
                 queries=list(task.queries) if task else [],
                 sub_question_ids=list(task.sub_question_ids) if task else [],
                 status=status,
-                sources_found=len(sources) - before_sources,
+                sources_found=len(all_agent_srcs),
+                sources_accepted=accepted_agent_count,
                 search_calls=search_calls_used - calls_before,
                 duration_ms=result.duration_ms,
                 error=error_text,
@@ -1101,6 +1177,77 @@ def make_nodes(
                 existing_ids.add(raw_claim.claim_id)
                 existing_stmts.add(stmt_key)
                 added += 1
+
+            # Kabul edilmiş erişilebilir akademik kaynakların (arXiv/Crossref/S2 özeti) sessizce düşmesini önle:
+            # Analist LLM bu kaynaklardan hiç iddia çıkarmadıysa özetten en uygun birebir cümleyi aday iddia yap.
+            if state["mode"] == "live":
+                claimed_sids = {c.initial_source_id for c in claims}
+                used_nums = [int(m.group(1)) for cid in existing_ids if (m := re.fullmatch(r"C(\d+)", cid))]
+                next_cid_num = max(used_nums, default=len(claims)) + 1
+                for ch in state["chunks"]:
+                    if ch.round_no != round_no or ch.source_id in claimed_sids:
+                        continue
+                    src = sources_by_id.get(ch.source_id)
+                    if (
+                        src is None
+                        or src.source_category != SourceCategory.ACADEMIC
+                        or not src.is_accessible
+                        or src.exclusion_reason
+                        or src.duplicate_of_source_id
+                    ):
+                        continue
+                    candidates_sents = [
+                        s for s in _extract_verbatim_sentences(ch.excerpt_text, state["question"])
+                        if not is_speculative(s) and not is_question_statement(s)
+                    ]
+                    if not candidates_sents:
+                        norm_ex = normalize_whitespace_nfc(ch.excerpt_text)
+                        for part in re.split(r"(?<=[.!])\s+", norm_ex):
+                            p = part.strip()
+                            if (
+                                25 <= len(p) <= 500
+                                and p in norm_ex
+                                and p[-1] in ".!"
+                                and not is_speculative(p)
+                                and not is_question_statement(p)
+                            ):
+                                candidates_sents.append(p)
+                                break
+                    if not candidates_sents:
+                        continue
+                    best_quote = normalize_whitespace_nfc(candidates_sents[0])
+                    stmt_norm = best_quote.lower()
+                    stmt_key = (stmt_norm, src.source_id if allow_independent_duplicates else "")
+                    if stmt_key in existing_stmts:
+                        continue
+                    q_toks = _content_tokens(best_quote)
+                    best_sq = (
+                        max(
+                            state["sub_questions"],
+                            key=lambda sq: (len(q_toks & _content_tokens(f"{sq.text} {sq.search_intent}")), -sq.order_index),
+                        ).sq_id
+                        if state["sub_questions"]
+                        else "SQ1"
+                    )
+                    q_lang = "tr" if looks_turkish(best_quote) else "en"
+                    cid = f"C{next_cid_num}"
+                    next_cid_num += 1
+                    claims.append(
+                        ClaimRecord(
+                            claim_id=cid,
+                            sq_id=best_sq,
+                            statement=best_quote,
+                            initial_source_id=src.source_id,
+                            initial_chunk_id=ch.chunk_id,
+                            initial_quote=best_quote,
+                            initial_quote_language=q_lang,
+                            round_created=round_no,
+                        )
+                    )
+                    existing_ids.add(cid)
+                    existing_stmts.add(stmt_key)
+                    claimed_sids.add(src.source_id)
+                    added += 1
 
             dur = int((time.monotonic() - t0) * 1000)
             events = _append_event(
@@ -1646,6 +1793,7 @@ def make_nodes(
             else:
                 final_status = RunStatus.COMPLETED
 
+        evidence_by_src = _supported_evidence_by_source(list(claims_by_id.values()), final_vers)
         if state["mode"] == "live" and not fatal_msg and not is_retry and supported_findings and (
             getattr(llm_provider, "engine", None) in ("evren", "local_llm") and _budget_allows_model(state, config)[0]
         ):
@@ -1661,7 +1809,7 @@ def make_nodes(
                 # Modelin yazdığı doğrudan yanıt yalnızca kanıta bağlı cümleleriyle kullanılır (atıf, sayı ve sözcük
                 # denetimi); hiçbir cümle geçmezse deterministik özet kalır.
                 grounded, rejected = validate_grounded_answer(
-                    enriched.short_answer, _supported_evidence_by_source(list(claims_by_id.values()), final_vers),
+                    enriched.short_answer, evidence_by_src,
                     language=lang,
                 )
                 if _CITATION_TAG_RE.search(grounded):
@@ -1680,20 +1828,89 @@ def make_nodes(
                 )
             except ProviderError as exc:
                 error = redact_secrets(exc.message, secrets)
-                if getattr(llm_provider, "engine", None) == "local_llm":
-                    # Yerel modelin yazdığı yanıt isteğe bağlıdır: başarısız olursa kanıttan üretilen yanıt kalır
-                    # ve araştırma 'kısmi' sayılmaz (doğrulanmış bulgular aynıdır).
-                    events = _append_event(
-                        events, "reporter", state["round_no"], "info", started_at, 0,
-                        (f"Model yazımı yanıt alınamadı ({error}); kanıt özetinden üretilen yanıt kullanıldı."
-                         if lang == "tr" else f"Model-written answer unavailable ({error}); evidence summary used."),
-                        on_event=on_event,
-                    )
-                else:
-                    events = _append_event(events, "reporter", state["round_no"], "error", started_at, 0,
-                                           error, on_event=on_event)
-                    fatal_type, fatal_msg = exc.error_type, error
-                    final_status = RunStatus.PARTIAL
+                # Doğrulanmış bulgular ve deterministik akademik sentez zaten hazır olduğundan, isteğe bağlı
+                # zenginleştirme çağrısındaki şema/uzunluk hatası tüm koşumu 'partial' durumuna düşürmez.
+                events = _append_event(
+                    events, "reporter", state["round_no"], "info", started_at, 0,
+                    (f"Model yazımı yanıt alınamadı ({error}); kanıt özetinden üretilen yanıt kullanıldı."
+                     if lang == "tr" else f"Model-written answer unavailable ({error}); evidence summary used."),
+                    on_event=on_event,
+                )
+
+        narrative = build_structured_academic_narrative(
+            question=state["question"],
+            language=lang,
+            research_mode=state.get("research_mode", "web"),
+            sub_questions=updated_sqs,
+            supported_findings=supported_findings,
+            conflicts=conflicts,
+            limitations=limitations,
+            sources=state["sources"],
+            short_answer=short_answer,
+        )
+        exec_summary = narrative["executive_summary"]
+        key_bullets = narrative["key_finding_bullets"]
+        thematic_secs: list[ThematicSection] = narrative["thematic_sections"]
+        domain_lims: list[str] = narrative["domain_limitations"]
+        conclusion_para = narrative["conclusion_paragraph"]
+
+        if enriched is not None and evidence_by_src:
+            if enriched.executive_summary.strip():
+                g_exec, _ = validate_grounded_answer(
+                    enriched.executive_summary, evidence_by_src, min_word_coverage=0.42, language=lang,
+                )
+                if _CITATION_TAG_RE.search(g_exec) and len(g_exec) >= 60:
+                    exec_summary = g_exec
+            if enriched.key_finding_bullets:
+                valid_bullets: list[str] = []
+                for b in enriched.key_finding_bullets[:6]:
+                    g_b, _ = validate_grounded_answer(b, evidence_by_src, min_word_coverage=0.45, language=lang)
+                    if _CITATION_TAG_RE.search(g_b):
+                        valid_bullets.append(g_b)
+                if len(valid_bullets) >= 2:
+                    key_bullets = valid_bullets[:5]
+            if enriched.thematic_sections:
+                valid_themes: list[ThematicSection] = []
+                for sec in enriched.thematic_sections[:4]:
+                    clean_h = re.sub(r"^(?:SQ\d+|C\d+)\s*[:·\-—]\s*", "", sec.heading.strip(), flags=re.I)
+                    if not clean_h:
+                        continue
+                    g_paras: list[str] = []
+                    for para in sec.paragraphs:
+                        g_p, _ = validate_grounded_answer(
+                            para, evidence_by_src, min_word_coverage=0.40, language=lang,
+                        )
+                        if _CITATION_TAG_RE.search(g_p):
+                            g_paras.append(g_p)
+                    if g_paras:
+                        cites_in_p = list(dict.fromkeys(_CITATION_TAG_RE.findall(" ".join(g_paras))))
+                        valid_themes.append(
+                            ThematicSection(
+                                heading=clean_h,
+                                paragraphs=g_paras,
+                                source_ids=[s for s in cites_in_p if s in sources_by_id],
+                                claim_ids=[cid for cid in sec.claim_ids if cid in claims_by_id],
+                            )
+                        )
+                if valid_themes:
+                    thematic_secs = valid_themes
+            if enriched.conclusion_paragraph.strip():
+                g_conc, _ = validate_grounded_answer(
+                    enriched.conclusion_paragraph, evidence_by_src, min_word_coverage=0.38, language=lang,
+                )
+                if _CITATION_TAG_RE.search(g_conc) and len(g_conc) >= 50:
+                    conclusion_para = g_conc
+            if enriched.domain_limitations:
+                clean_llm_lims = [
+                    lim.strip() for lim in enriched.domain_limitations
+                    if lim.strip() and not is_guardrail_noise(lim)
+                ]
+                for item in clean_llm_lims[:4]:
+                    if item.lower() not in {d.lower() for d in domain_lims}:
+                        domain_lims.append(item)
+
+        if conclusion_para and final_status != RunStatus.FAILED:
+            overall_assessment = conclusion_para
 
         method_scope = (
             f"Derinlik: {state['depth']} · Taranan kaynak: {len(state['sources'])} · "
@@ -1705,6 +1922,11 @@ def make_nodes(
             title=title,
             language=RunLanguage(lang),
             short_answer=short_answer,
+            executive_summary=exec_summary,
+            key_finding_bullets=key_bullets,
+            thematic_sections=thematic_secs,
+            domain_limitations=domain_lims,
+            conclusion_paragraph=conclusion_para,
             **report_items(
                 supported_findings, lang, enriched, question=state["question"],
                 sub_questions=updated_sqs, limitations=limitations,

@@ -13,6 +13,7 @@ from p04_research.models import (
     EvidenceChunk,
     EvidenceLevel,
     EvidenceRole,
+    SourceCategory,
     SourceRecord,
     SourceType,
     VerdictEvidenceItem,
@@ -189,9 +190,18 @@ def clean_report_title(title: str) -> str:
             return parts[0].strip()
     return cleaned
 
-_INTERROGATIVE_HINTS = (
-    "kaç ", "nasıl ", "neden ", "hangi ", "kimler ", "ne kadar ",
-    "olacak mı", "olabilir mi", "alabilirler mi", "how many ", "will there be",
+_INTERROGATIVE_PATTERNS = (
+    r"(?<![\w'’])kaç\b",
+    r"(?<![\w'’])nasıl\b",
+    r"(?<![\w'’])neden\b(?!\s+(?:ol|olan|oldu|olmuş|olmakta))",
+    r"(?<![\w'’])hangi\b",
+    r"(?<![\w'’])kimler\b",
+    r"(?<![\w'’])ne\s+kadar\b",
+    r"\bolacak\s+mı\b",
+    r"\bolabilir\s+mi\b",
+    r"\balabilirler\s+mi\b",
+    r"\bhow\s+many\b",
+    r"\bwill\s+there\s+be\b",
 )
 
 _MEASUREMENT_SCOPE_HINTS = (
@@ -312,12 +322,71 @@ def is_page_accessible(content: str, url: str = "") -> bool:
     return True
 
 
+_FORUM_QA_DOMAINS = (
+    "quora.com",
+    "reddit.com",
+    "eksisozluk.com",
+    "eksisozluk1923.com",
+    "eksisozluk42.com",
+    "uludagsozluk.com",
+    "incisozluk.com.tr",
+    "kizlarsoruyor.com",
+    "brainly.com",
+    "eodev.com",
+    "answers.yahoo.com",
+    "answers.com",
+    "stackexchange.com",
+    "stackoverflow.com",
+    "superuser.com",
+    "serverfault.com",
+    "askubuntu.com",
+    "donanimhaber.com",
+)
+
+
+def is_forum_or_qa_source(url: str) -> bool:
+    """Quora, soru-cevap toplulukları ve forum sitelerini düşük öncelik için tespit eder."""
+    parts = urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    return (
+        any(host == domain or host.endswith("." + domain) for domain in _FORUM_QA_DOMAINS)
+        or any(label in {"forum", "forums", "community", "discuss", "questions"} for label in host.split("."))
+        or bool(re.search(r"/(?:forum|forums|sosyal|community|questions|qna)(?:/|$)", parts.path, re.IGNORECASE))
+    )
+
+
+def source_quality_tier(
+    source_type: SourceType,
+    url: str = "",
+    is_academic_category: bool = False,
+) -> int:
+    """Kaynak kalite öncelik katmanı (küçük değer = daha yüksek öncelik: 0 akademik, 1 kurumsal, ..., 4 forum/Q&A, 5 sosyal)."""
+    if source_type == SourceType.VIDEO_SOCIAL_MEDIA:
+        return 5
+    if is_forum_or_qa_source(url):
+        return 4
+    if is_academic_category or source_type in (SourceType.ACADEMIC_PEER_REVIEWED, SourceType.ACADEMIC_PREPRINT):
+        return 0
+    if source_type in (
+        SourceType.OFFICIAL_INSTITUTION,
+        SourceType.RESEARCH_ORG_REPORT,
+        SourceType.CORPORATE_PRIMARY_DATA,
+        SourceType.UPLOADED_DOCUMENT,
+    ):
+        return 1
+    if source_type in (SourceType.TRUSTED_SECONDARY_ANALYSIS, SourceType.ENCYCLOPEDIA):
+        return 2
+    return 3
+
+
 def is_review_source(url: str) -> bool:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     domains = (
         "tripadvisor.com", "tripadvisor.com.tr", "foursquare.com", "eksisozluk.com",
-        "eksisozluk1923.com", "eksisozluk42.com", "yelp.com", "reddit.com",
+        "eksisozluk1923.com", "eksisozluk42.com", "yelp.com", "reddit.com", "quora.com",
     )
     return (
         any(host == domain or host.endswith("." + domain) for domain in domains)
@@ -347,12 +416,12 @@ def classify_source_type(
         "instagram.com", "facebook.com", "fb.com", "reddit.com",
     )
     if any(host == domain or host.endswith("." + domain) for domain in social_domains) or any(
-        k in combined for k in ("youtube", "video transkript", "video transcript")
+        k in combined for k in ("video transkript", "video transcript")
     ):
         return SourceType.VIDEO_SOCIAL_MEDIA
     if any(host == domain or host.endswith("." + domain) for domain in ("wikipedia.org", "britannica.com", "kureansiklopedi.com")):
         return SourceType.ENCYCLOPEDIA
-    if is_review_source(url) or host.startswith(("sertifika.", "kurs.", "courses.")):
+    if is_review_source(url) or is_forum_or_qa_source(url) or host.startswith(("sertifika.", "kurs.", "courses.")):
         return SourceType.NEWS_BLOG_OPINION
     if host.endswith((".gov", ".gov.tr", ".bel.tr", ".tsk.tr", ".mil", ".europa.eu")):
         return SourceType.OFFICIAL_INSTITUTION
@@ -374,7 +443,7 @@ def classify_source_type(
             "acikerisim.",
             "inased.org",
         )
-    ) or any(k in combined for k in ("peer-reviewed", "hakemli", "doi:", "journal of", "randomized cohort", "dergisi", "meta-sentez")):
+    ) or any(k in combined for k in ("peer-reviewed", "hakemli", "doi:", "journal of", "randomized cohort", "akademik dergi", "bilimsel dergi", "meta-sentez")):
         return SourceType.ACADEMIC_PEER_REVIEWED
 
     if any(host.endswith(suf) for suf in (".gov", ".gov.tr", ".tsk.tr", ".mil", ".europa.eu")) or any(
@@ -383,8 +452,12 @@ def classify_source_type(
         return SourceType.OFFICIAL_INSTITUTION
 
     if any(
-        k in combined
-        for k in ("pwc", "mckinsey", "gartner", "deloitte", "forrester", "pew research", "brookings", "enstitüsü", "gözlemevi", "araştırma merkezi", "stanford", "mit")
+        re.search(pat, combined)
+        for pat in (
+            r"\bpwc\b", r"\bmckinsey\b", r"\bgartner\b", r"\bdeloitte\b", r"\bforrester\b",
+            r"pew research", r"\bbrookings\b", r"enstitüsü", r"gözlemevi", r"araştırma merkezi",
+            r"\bstanford\b", r"\bmit\b",
+        )
     ):
         return SourceType.RESEARCH_ORG_REPORT
 
@@ -523,6 +596,8 @@ def evaluate_source_quality_and_relevance(
         cred += 0.08
     if method == "search_snippet":
         cred -= 0.08
+    if is_forum_or_qa_source(url) and s_type != SourceType.VIDEO_SOCIAL_MEDIA:
+        cred = min(cred, 0.32)
     if not accessible:
         cred = 0.0
     cred = round(max(0.0, min(1.0, cred)), 2)
@@ -550,7 +625,7 @@ def _is_question_or_distant_projection(statement: str, quote: str, research_ques
     if s_clean.endswith("?") or q_clean.endswith("?"):
         return "Soru cümlesi ölçülmüş kanıt olarak kabul edilemez."
     lower_both = f"{s_clean} {q_clean}".lower()
-    if any(h in lower_both for h in _INTERROGATIVE_HINTS):
+    if any(re.search(pat, lower_both) for pat in _INTERROGATIVE_PATTERNS):
         return "Soru veya varsayımsal sorgu ifadesi kanıt olarak kabul edilemez."
 
     if research_question:
@@ -582,8 +657,15 @@ def _detect_temporal_or_topical_irrelevance(
 
     rel_score, _ = compute_topical_relevance(research_question, f"{statement} {quote}")
     source_context = any(
-        source.relevance_score >= 0.5
-        and compute_topical_relevance(research_question, "", source.title)[0] >= 0.5
+        (
+            source.relevance_score >= 0.5
+            and compute_topical_relevance(research_question, "", source.title)[0] >= 0.5
+        )
+        or (
+            source.source_category == SourceCategory.ACADEMIC
+            and not source.exclusion_reason
+            and source.relevance_score >= 0.15
+        )
         for source in supporting_sources
     )
     if rel_score < 0.15 and not source_context:
@@ -808,7 +890,7 @@ def enforce_verification_guardrails(
                 )
                 speaker_cue = any(
                     tok in f"{claim.statement} {all_quote_text}".lower()
-                    for tok in ("konuşmacı", "videoda", "youtube", "speaker", "iddia etti", "röportaj")
+                    for tok in ("konuşmacı", "videoda", "youtube videosunda", "speaker", "iddia etti", "röportajda")
                 )
                 if (all_video or speaker_cue) and independent_count < 2:
                     verdict = VerdictStatus.INSUFFICIENT
@@ -1052,8 +1134,20 @@ def find_cross_source_conflicts(
             pa, pb = ta - subject, tb - subject
             if not pa or not pb or len(pa & pb) / min(len(pa), len(pb)) < 0.5:
                 continue
-            # Farklı türden sayılar (yıl ↔ metre) aynı niceliğin farklı değeri değildir
+            # Farklı türden sayılar (yıl ↔ metre), açıkça farklı metrikler (soket ↔ istasyon) ve başlangıç ↔ bitiş
+            # yılları ("1944 yılında başladı" ↔ "1953 yılında tamamlandı") aynı niceliğin çelişen değeri değildir.
             if not (_number_kinds(a.statement, na - common) & _number_kinds(b.statement, nb - common)):
+                continue
+            fa, fb = _fold_tr_ascii(a.statement), _fold_tr_ascii(b.statement)
+            if ("soket" in fa) != ("soket" in fb) and ("istasyon" in fa or "istasyon" in fb):
+                continue
+            has_start_a = bool(re.search(r"\b(?:basla\w*|temel\w*|began|started|commenced)\b", fa))
+            has_start_b = bool(re.search(r"\b(?:basla\w*|temel\w*|began|started|commenced)\b", fb))
+            has_end_a = bool(re.search(r"\b(?:tamamlan\w*|bit\w*|acil\w*|completed|finished|opened)\b", fa))
+            has_end_b = bool(re.search(r"\b(?:tamamlan\w*|bit\w*|acil\w*|completed|finished|opened)\b", fb))
+            if (has_start_a and has_end_b and not has_end_a and not has_start_b) or (
+                has_end_a and has_start_b and not has_start_a and not has_end_b
+            ):
                 continue
             # Ortak konu her iki alıntıda da geçmeli: küçük model başka bir varlığın değerini (ör. "bu devasa
             # resif 1.000 km'den uzun") "Amazon Nehri" iddiası olarak yazdığında sahte çelişki oluşmasın.

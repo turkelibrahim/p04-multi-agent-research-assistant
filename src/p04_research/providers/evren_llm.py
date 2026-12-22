@@ -29,9 +29,11 @@ from p04_research.models import (
     PlannedSubQuestionLLM,
     PlannerOutput,
     ReporterSynthesisOutput,
+    SourceCategory,
     SourceRecord,
     SubQuestion,
     SubQuestionStatus,
+    ThematicSectionLLM,
     TranslationOutput,
     VerdictStatus,
     VerificationRecord,
@@ -44,6 +46,7 @@ from p04_research.verification_rules import (
     extract_topic,
     faithful_translation,
     normalize_whitespace_nfc,
+    source_quality_tier,
     wants_detail,
 )
 
@@ -141,14 +144,39 @@ def _role_examples() -> dict[type, str]:
             "evidence_items": [{"source_id": "S1", "chunk_id": "E1", "quote": "<exact substring of the chunk>",
                                 "role": roles}],
         }]},
-        DirectAnswerLLM: {"short_answer": "<2-4 sentences, each ending with [S#]>"},
+        DirectAnswerLLM: {
+            "short_answer": "<2-4 sentences, each ending with [S#]>",
+            "executive_summary": "<1 cohesive paragraph ending sentences with [S#]>",
+            "key_finding_bullets": ["<key finding [S1]>"],
+            "thematic_sections": [{"heading": "<Theme Title>", "paragraphs": ["<synthesized paragraph [S1]>"],
+                                   "source_ids": ["S1"], "claim_ids": ["C1"]}],
+            "domain_limitations": ["<scientific or scope limitation>"],
+            "conclusion_paragraph": "<cohesive closing paragraph [S1]>",
+        },
         TranslationOutput: {"items": [{"index": 0, "text": "..."}]},
         ReporterSynthesisOutput: {
-            "title": "...", "short_answer": "...", "key_facts": [{"label": "...", "value": "...", "source_ids": ["S1"]}],
+            "title": "...",
+            "short_answer": "<3-5 sentences, each ending with [S#]>",
+            "executive_summary": "<1 cohesive academic paragraph covering essence, mechanisms/benefits, and constraints with [S#]>",
+            "key_finding_bullets": ["<concise key finding [S1]>"],
+            "thematic_sections": [
+                {
+                    "heading": "<Logical Theme Heading (no SQ1/C1)>",
+                    "paragraphs": ["<cohesive academic paragraph synthesizing findings, metrics, and mechanisms [S1]>"],
+                    "source_ids": ["S1"],
+                    "claim_ids": ["C1"],
+                }
+            ],
+            "domain_limitations": ["<substantive scientific, methodological, or scope limitation>"],
+            "conclusion_paragraph": "<1 cohesive closing paragraph synthesizing overall outcomes [S1]>",
+            "key_facts": [{"label": "...", "value": "...", "source_ids": ["S1"]}],
             "timeline": [{"date": "...", "event": "...", "source_ids": ["S1"]}],
-            "follow_up_questions": [{"label": "...", "value": "...", "source_ids": []}], "related_topics": [],
-            "sub_question_updates": [{"sq_id": "SQ1", "status": statuses}], "open_questions": ["..."],
-            "limitations_summary": None, "overall_assessment": "...",
+            "follow_up_questions": [{"label": "...", "value": "...", "source_ids": []}],
+            "related_topics": [],
+            "sub_question_updates": [{"sq_id": "SQ1", "status": statuses}],
+            "open_questions": ["..."],
+            "limitations_summary": None,
+            "overall_assessment": "...",
         },
     }
     return {model: json.dumps(example, ensure_ascii=False, separators=(",", ":")) for model, example in examples.items()}
@@ -174,6 +202,35 @@ def structured_output_instruction(model: type[BaseModel]) -> str:
     return ("Respond ONLY with one JSON object that matches this JSON Schema. "
             "No markdown, no code fences, no commentary.\nJSON Schema: "
             + json.dumps(model.model_json_schema(), ensure_ascii=False, separators=(",", ":")))
+
+
+def _salvage_reporter(obj: dict) -> ReporterSynthesisOutput | None:
+    """Rapor sentezinde isteğe bağlı alt listelerden biri bozuksa geçerli anlatı alanlarını kurtarır."""
+    if not isinstance(obj, dict):
+        return None
+    short = str(obj.get("short_answer") or obj.get("executive_summary") or "").strip()
+    if not short:
+        return None
+    themes: list[ThematicSectionLLM] = []
+    for raw_t in obj.get("thematic_sections") or []:
+        if isinstance(raw_t, dict) and raw_t.get("heading"):
+            paras = raw_t.get("paragraphs")
+            if isinstance(paras, str) and paras.strip():
+                raw_t = {**raw_t, "paragraphs": [paras.strip()]}
+            try:
+                themes.append(ThematicSectionLLM.model_validate(raw_t))
+            except ValidationError:
+                continue
+    return ReporterSynthesisOutput(
+        title=str(obj.get("title") or ""),
+        short_answer=short,
+        executive_summary=str(obj.get("executive_summary") or short),
+        key_finding_bullets=[str(x).strip() for x in (obj.get("key_finding_bullets") or []) if isinstance(x, str) and x.strip()],
+        thematic_sections=themes,
+        domain_limitations=[str(x).strip() for x in (obj.get("domain_limitations") or []) if isinstance(x, str) and x.strip()],
+        conclusion_paragraph=str(obj.get("conclusion_paragraph") or obj.get("overall_assessment") or ""),
+        overall_assessment=str(obj.get("overall_assessment") or obj.get("conclusion_paragraph") or ""),
+    )
 
 
 def _salvage_plan(obj: dict) -> PlannerOutput | None:
@@ -572,6 +629,11 @@ class EvrenLLMProvider:
                         if parsed is None:
                             raise
                         salvage = None
+                    elif text_format is ReporterSynthesisOutput:
+                        parsed = _salvage_reporter(content_obj)
+                        if parsed is None:
+                            raise
+                        salvage = None
                     elif salvage is None or not isinstance(content_obj.get(salvage[0]), list):
                         raise
                     valid_items = [] if salvage else None
@@ -675,6 +737,7 @@ class EvrenLLMProvider:
                 "publisher": source.publisher,
                 "published_date": source.published_date or "Unknown",
                 "language": source.language,
+                "category": source.source_category.value,
             }
             if source.duplicate_of_source_id:
                 meta["duplicate_of_source_id"] = source.duplicate_of_source_id
@@ -692,6 +755,11 @@ class EvrenLLMProvider:
                 chunk.chunk_id not in required,
                 not bool(sources_by_id[chunk.source_id].academic and
                          sources_by_id[chunk.source_id].academic.doi in self.config.research_options.included_dois),
+                source_quality_tier(
+                    sources_by_id[chunk.source_id].source_type,
+                    sources_by_id[chunk.source_id].url,
+                    sources_by_id[chunk.source_id].source_category == SourceCategory.ACADEMIC,
+                ),
                 -sources_by_id[chunk.source_id].relevance_score,
                 -sources_by_id[chunk.source_id].credibility_score,
                 chunk.chunk_id,
@@ -777,6 +845,11 @@ class EvrenLLMProvider:
             not any(c.round_no == round_no for c in usable if c.source_id == sid),
             not bool(by_id[sid].academic and
                      by_id[sid].academic.doi in self.config.research_options.included_dois),
+            source_quality_tier(
+                by_id[sid].source_type,
+                by_id[sid].url,
+                by_id[sid].source_category == SourceCategory.ACADEMIC,
+            ),
             -by_id[sid].relevance_score, -by_id[sid].credibility_score, sid,
         ))
         group_count = min(4, max(2, (len(source_ids) + 5) // 6))
@@ -813,7 +886,10 @@ class EvrenLLMProvider:
             f"- ALWAYS write statement in '{language}' even when the quote is in another language (translate faithfully); keep initial_quote verbatim and optionally add explanatory_note in '{language}'. At most 30 words.\n"
             "- One claim per distinct fact (each date, number, name or measurement). If the question asks several things "
             "(e.g. when AND how tall), extract a separate claim for each part that the chunks answer.\n"
-            "- Prefer facts that directly answer the question; cover every sub_question that has evidence. Return at most 6 claims."
+            "- SOURCE PRIORITY: Prioritize academic ('category': 'academic') and official/institutional sources over "
+            "general blogs or Q&A/forum snippets. When academic abstracts/excerpts are provided and relevant, extract "
+            "at least one concrete, verbatim-quoted claim from each relevant academic source.\n"
+            "- Prefer facts that directly answer the question; cover every sub_question that has evidence. Return at most 8 claims."
         )
         base_fields = {
             "question": question,
@@ -960,27 +1036,29 @@ class EvrenLLMProvider:
         sources: list[SourceRecord],
     ) -> tuple[ReporterSynthesisOutput, UsageDelta]:
         system = (
-            "You are Node 5 (Reporter). Synthesize a concise, strictly grounded short_answer and update sub-question statuses.\n"
-            f"Write all prose in '{language}'.\n"
-            "CRITICAL RULES:\n"
-            "- Only cite source IDs present in sources using [S#] format.\n"
-            "- If two independent sources conflict ('conflicting'), do NOT state a definitive winner in short_answer; explain both sides.\n"
-            "- Never present 'insufficient' or 'contradicted' claims as verified facts.\n"
-            "- If nothing is supported, state that clearly.\n"
-            "- Use ONLY the claims given; never add background knowledge, numbers or dates that are not in a supported claim.\n"
-            "- If the question asks about something the claims do not cover (e.g. a future year or a missing metric), "
-            "say so explicitly in the first sentence and only then give related verified context, labelled as context.\n"
-            "- short_answer: 3-5 sentences, start with the direct answer, each sentence adds a DIFFERENT fact; "
-            "never restate the same fact (e.g. location) twice."
+            "You are Node 5 (Academic Report Synthesizer & Writer). Transform the verified claims into a cohesive, "
+            "publication-grade academic synthesis.\n"
+            f"Write ALL headings and prose strictly in '{language}'.\n"
+            "CRITICAL GROUNDING & CITATION RULES:\n"
+            "- Cite ONLY source IDs present in `sources` using `[S#]` format at the end of the clause or sentence.\n"
+            "- Use ONLY facts, numbers, units, dates, and mechanisms present in `supported` claims (and `conflicting` claims when comparing differing measurements). NEVER invent numbers, dates, or external background facts.\n"
+            "- NEVER present `insufficient` or `contradicted` claims as verified facts.\n"
+            "- If two independent sources conflict (`conflicting`), present both values neutrally with their `[S#]` citations without declaring a winner.\n"
+            "- NEVER print raw internal IDs (`C1`, `C2`, `SQ1`, `SQ2`) or verification audit labels inside prose or headings.\n"
+            "REQUIRED ACADEMIC STRUCTURE:\n"
+            "1. `executive_summary`: 1 cohesive academic paragraph (4-6 sentences) summarizing the core essence of the topic, primary mechanisms/benefits, key quantitative evidence, and main constraints, with `[S#]` citations.\n"
+            "2. `short_answer`: Concise 3-4 sentence direct answer for quick preview, each sentence adding a distinct verified fact with `[S#]`.\n"
+            "3. `key_finding_bullets`: 4-5 concise, high-impact bullet sentences highlighting the most critical verified takeaways, each ending with `[S#]`.\n"
+            "4. `thematic_sections`: Group the verified findings into 2 to 3 logical, descriptive thematic headings (e.g., 'Technological Mechanisms and Performance Gains', 'Infrastructure Scale and Market Dynamics' — NEVER 'SQ1' or question strings). For each theme, write 1-2 fluent, scientific paragraphs synthesizing related findings, numerical metrics, mechanisms, and scientific caveats with `[S#]` citations, and list the used `source_ids` and `claim_ids`.\n"
+            "5. `conclusion_paragraph` (and `overall_assessment`): 1 cohesive closing paragraph integrating all thematic findings into a balanced synthesis and bounding what remains unestablished, with `[S#]` citations.\n"
+            "6. `domain_limitations`: Distinct, substantive scientific/methodological/scope limitations drawn from the sources and coverage (e.g., abstract-only papers, sample boundaries, unresolved cross-source measurement differences) — NEVER include software/programmatic guardrail messages.\n"
+            "7. Populate `key_facts`, `timeline`, `follow_up_questions`, `related_topics`, `sub_question_updates`, and `open_questions` strictly from supported findings."
         )
-        system += (" Populate key_facts, timeline, follow_up_questions and related_topics with source_ids. "
-                   "Copy concrete values and timeline text from supported findings only.")
         payload = json.dumps(
             {
                 "question": question,
                 "language": language,
                 "sub_questions": [{"sq_id": sq.sq_id, "text": sq.text} for sq in sub_questions],
-                # İddia + nihai karar tek kayıtta; alıntılar raporlayıcıya gerekmez (kanıt bağlantıları ayrıca korunur)
                 "claims": compact_claim_verdicts(claims, verifications),
                 "sources": [
                     {
@@ -988,6 +1066,7 @@ class EvrenLLMProvider:
                         "title": s.title,
                         "publisher": s.publisher,
                         "published_date": s.published_date or "Unknown",
+                        "category": s.source_category.value,
                     }
                     for s in sources
                 ],

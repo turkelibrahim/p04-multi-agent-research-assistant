@@ -201,6 +201,74 @@ def test_same_subject_different_measures_are_not_conflicts():
             for c in claims]
     assert find_cross_source_conflicts(claims, vers, sources) == [("C2", "C6")]
 
+    # Başlangıç yılı ("1944 yılında başlamıştır") ile tamamlanma yılı ("1953 yılında tamamlandı") çelişki değildir
+    start_end_claims = [
+        claim("C7", "S3", "Anıtkabir inşaatı 1953 yılında tamamlandı"),
+        claim("C8", "S4", "Anıtkabir'in inşaatı 1944 yılında başlamıştır"),
+    ]
+    se_vers = [VerificationRecord(claim_id=c.claim_id, round_no=1, verdict=VerdictStatus.SUPPORTED, rationale="ok")
+               for c in start_end_claims]
+    assert find_cross_source_conflicts(start_end_claims, se_vers, sources) == []
+
+
+def test_real_run_regressions_source_classification_interrogative_and_url_anchor():
+    """Canlı kullanıcı koşularında bulunan 5 somut hata regresyon testi."""
+    from p04_research.models import SourceType
+    from p04_research.providers.academic_search import academic_source_on_topic
+    from p04_research.verification_rules import (
+        _is_question_or_distant_projection,
+        classify_source_type,
+    )
+    from p04_research.workflow.query_quality import QueryAnchor, anchored_queries
+
+    # 1) Wikipedia ve Hürriyet makalesi metin içinde 'YouTube' geçti diye VIDEO_SOCIAL_MEDIA sayılmamalı
+    assert classify_source_type(
+        "https://tr.wikipedia.org/wiki/Do%C4%9Fan_Kabak",
+        "Doğan Kabak",
+        "tr.wikipedia.org",
+        "Doğan Kabak Türk otomobil gazetecisi ve YouTube içerik üreticisidir.",
+    ) == SourceType.ENCYCLOPEDIA
+    assert classify_source_type(
+        "https://www.hurriyet.com.tr/haberler/dogan-kabak-kimdir",
+        "Doğan Kabak kimdir?",
+        "hurriyet.com.tr",
+        "TopGear dergisi yayıncısı Doğan Kabak YouTube kanalında otomobil incelemeleri yayınlıyor.",
+    ) != SourceType.VIDEO_SOCIAL_MEDIA
+
+    # 2) Habertürk'te 'TopGear dergisi' veya blogda 'gizemi' geçti diye ACADEMIC / RESEARCH_ORG olmamalı
+    assert classify_source_type(
+        "https://www.haberturk.com/dogan-kabak-kimdir",
+        "Doğan Kabak kimdir?",
+        "haberturk.com",
+        "Doğan Kabak TopGear dergisi yayıncılığını üstlenmiştir.",
+    ) != SourceType.ACADEMIC_PEER_REVIEWED
+    assert classify_source_type(
+        "https://www.prontotour.com/blog/gizemi-cozulemeyen-misir-piramitleri",
+        "Gizemi Çözülemeyen Mısır Piramitleri",
+        "prontotour.com",
+        "Mısır piramitlerinin gizemi turistlerin ilgisini çekiyor.",
+    ) != SourceType.RESEARCH_ORG_REPORT
+
+    # 3) 'Dönemi'ne kadar hüküm süren...' ifadesi 'ne kadar' soru kalıbıyla yanlışlıkla reddedilmemeli
+    stmt = "Piramitlerin çoğu Eski Krallık Dönemi'nden Orta Krallık Dönemi'ne kadar hüküm süren firavunların mezarları olarak inşa edilmiştir."
+    assert _is_question_or_distant_projection(stmt, stmt, "piramitler hakkında bilgi ver") is None
+
+    # 4) 'otopark.com youtube kanalı...' sorusunda 'TRT Çocuk Kanalında...' makalesi konu dışı elenmeli
+    q_otopark = "otopark.com youtube kanalı ne tür videolar çekiyor ve sahibi kimdir."
+    assert not academic_source_on_topic(
+        q_otopark,
+        [q_otopark],
+        "TRT Çocuk Kanalında Yayınlanan Çizgi Filmlerin Gelişim Alanlarına Göre Değerlendirilmesi",
+        "Türkiye'de en fazla seyredilen kanallar arasında başı çeken TRT Çocuk kanalında çizgi filmler yayınlanmaktadır.",
+    )
+
+    # 5) Ham YouTube URL'si içeren soruda kanal adı (@OTOPARKCOM -> OTOPARKCOM) konu çapası olarak korunmalı
+    url_q = "https://www.youtube.com/@OTOPARKCOM bu kanalın sahibi kimdir ve ne tür videolar üretir"
+    anchor = QueryAnchor(url_q)
+    qs = anchored_queries(url_q, ["bu kanalın sahibi kimdir"], None, 2)
+    assert "otoparkcom" in anchor.anchor.lower()
+    assert all("otoparkcom" in q.lower() and "https://" not in q.lower() for q in qs)
+
 
 # --- Model yazımı yanıt ve çeviri --------------------------------------------------------------------
 

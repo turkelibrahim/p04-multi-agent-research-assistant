@@ -133,6 +133,10 @@ _GENERIC_TERM_PREFIXES = (
     # anestezi programı makalelerini yalnızca "hakkında bilgi" ile geçiriyordu)
     "hakk", "bilgi", "edin", "nere", "miyim", "mıyım", "misin", "mısın", "araştır", "arastir", "olabil",
     "bulunab", "about", "informat", "find", "can", "could", "would", "learn", "öğren", "ogren", "konu", "topic",
+    # Kanal/platform/üretim soru sözcükleri (canlı koşu: "otopark.com youtube kanalı ne tür videolar çekiyor ve sahibi kimdir"
+    # sorgusunda yalnızca "kanalı" üzerinden "TRT Çocuk Kanalında Yayınlanan..." makaleleri geçiyordu)
+    "youtube", "kanal", "channel", "video", "sahib", "sahip", "kuruc", "owner", "founder", "üret", "uret",
+    "çekiy", "cekiy", "sites", "websit", "kimdir",
 )
 
 
