@@ -22,7 +22,7 @@ from p04_research.eval.metrics import (
 from p04_research.eval.single_agent import run_single_agent_live, run_single_agent_offline
 from p04_research.models import RunBundle, SubQuestionStatus
 from p04_research.providers.base import SearchProvider, SearchResponse
-from p04_research.providers.evren_llm import EvrenLLMProvider
+from p04_research.providers.llm_factory import make_llm
 from p04_research.workflow.graph import execute_research_run
 
 
@@ -67,10 +67,14 @@ def _bundle_to_eval_record(
                 quoted_source_id=quoted_sid,
                 verdict=ver.verdict.value,
                 human_supported=human_scores.get(h_key),
+                asserted=ver.verdict.value == "supported",
             )
         )
 
+    conflict_flagged = any(v.verdict.value == "conflicting" for v in final_vers.values()) or bool(
+        bundle.report and bundle.report.conflicts)
     return EvalRunRecord(
+        conflict_flagged=conflict_flagged,
         case_id=case.case_id,
         method="multi_agent",
         status=bundle.metadata.status.value,
@@ -89,6 +93,9 @@ def _bundle_to_eval_record(
         total_sub_questions=len(bundle.sub_questions),
         total_tokens=bundle.metadata.total_tokens,
         estimated_cost_usd=bundle.metadata.estimated_cost_usd,
+        quality_score=bundle.report.quality_score if bundle.report else None,
+        gold_claims=[(c.statement, c.verdict.value) for c in case.claims],
+        error=bundle.metadata.error_message,
     )
 
 
@@ -115,6 +122,13 @@ def _render_summary_markdown(
         f"| İnsan Destek Oranı | {single_m.human_support_rate} | {multi_m.human_support_rate} |",
         f"| Ortalama Süre (ms) | {single_m.mean_duration_ms} | {multi_m.mean_duration_ms} |",
         f"| Toplam Model / Arama Çağrısı | {single_m.total_model_calls} / {single_m.total_search_calls} | {multi_m.total_model_calls} / {multi_m.total_search_calls} |",
+        f"| Olgusal Doğruluk (altın iddia) | {single_m.factual_accuracy_rate} | {multi_m.factual_accuracy_rate} |",
+        f"| Atıf Doğruluğu | {single_m.citation_accuracy_rate} | {multi_m.citation_accuracy_rate} |",
+        f"| Kanıt Kapsamı | {single_m.evidence_coverage_rate} | {multi_m.evidence_coverage_rate} |",
+        f"| Desteklenmeyen İddia Oranı | {single_m.unsupported_claim_rate} | {multi_m.unsupported_claim_rate} |",
+        f"| Halüsinasyon Oranı (uydurma alıntı) | {single_m.hallucination_rate} | {multi_m.hallucination_rate} |",
+        f"| Rapor Kalitesi (ort.) | {single_m.report_quality_mean} | {multi_m.report_quality_mean} |",
+        f"| Toplam Token | {single_m.total_tokens_reported if single_m.total_tokens_reported is not None else 'Ölçülmedi'} | {multi_m.total_tokens_reported if multi_m.total_tokens_reported is not None else 'Ölçülmedi'} |",
         "",
     ]
     return "\n".join(lines)
@@ -125,9 +139,39 @@ def run_benchmark(
     config: AppConfig | None = None,
     output_dir: Path | None = None,
     human_scores_path: Path | None = None,
+    provider: str | None = None,
+    case_ids: list[str] | None = None,
+    records_out: list | None = None,
+    progress=None,
+    dataset: str = "k11",
+    local_model: str | None = None,
 ) -> tuple[MethodMetrics, MethodMetrics, Path | None]:
-    """10 soruluk sabit kaynaklı K11 karşılaştırmasını tek ajan ve çok ajanlı için yürütür."""
+    """Sabit kaynaklı K11 karşılaştırmasını tek ajan ve çok ajanlı için aynı koşullarda yürütür.
+
+    Canlı modda iki yöntem de AYNI sağlayıcı/model (EVREN veya Yerel LLM), AYNI soru ve AYNI sabit kaynak seti ile
+    çalışır; arama sonucu değişkenliği bu sayede ortadan kalkar. Çevrimdışı mod betik tabanlı bir boru hattı
+    sınamasıdır (simülasyon) ve model kalitesi ölçümü değildir.
+    """
     cfg = config or load_config()
+    if provider:
+        from dataclasses import replace as _replace
+
+        cfg = _replace(cfg, llm_provider=provider, fallback_policy="stop")
+    if local_model:
+        # Yalnızca bu değerlendirme için model seçimi; kayıtlı varsayılan model değiştirilmez
+        from dataclasses import replace as _replace
+
+        cfg = _replace(cfg, local_llm_model=local_model)
+    reference_cases: dict = {}
+    if dataset == "k12":
+        if mode != "live":
+            raise ValueError("K12 veri seti yalnızca canlı modda çalışır (betikli simülasyonu yoktur).")
+        from p04_research.eval.benchmark_v2 import REFERENCE_CASES
+
+        reference_cases = {c.case_id: c for c in REFERENCE_CASES if not case_ids or c.case_id in case_ids}
+        cases = [c.as_benchmark_case() for c in reference_cases.values()]
+    else:
+        cases = [c for c in BENCHMARK_CASES if not case_ids or c.case_id in case_ids]
     human_scores: dict[str, bool] = {}
     if human_scores_path and human_scores_path.exists():
         raw_scores = json.loads(human_scores_path.read_text(encoding="utf-8"))
@@ -137,10 +181,12 @@ def run_benchmark(
     single_runs: list[EvalRunRecord] = []
     multi_runs: list[EvalRunRecord] = []
 
-    for case in BENCHMARK_CASES:
+    for index, case in enumerate(cases):
+        if progress:
+            progress(index, len(cases), case.case_id)
         if mode == "live":
-            s_rec = run_single_agent_live(case, cfg)
-            llm = EvrenLLMProvider(cfg)
+            s_rec = run_single_agent_live(case, cfg, cfg.llm_provider)
+            llm = make_llm(cfg, cfg.llm_provider)
             search = _FixedSourceOnlySearch(case)
             bundle, _, _ = execute_research_run(
                 question=case.question,
@@ -174,11 +220,26 @@ def run_benchmark(
 
     single_m = evaluate_method_runs("single_agent", single_runs)
     multi_m = evaluate_method_runs("multi_agent", multi_runs)
+    if reference_cases:
+        from p04_research.eval.reference_scoring import aggregate, score_case
+
+        for metrics, runs in ((single_m, single_runs), (multi_m, multi_runs)):
+            scores = [score_case(reference_cases[r.case_id], [c.statement for c in r.claims if c.asserted],
+                                 r.conflict_flagged,
+                                 [c.statement for c in r.claims if not c.asserted and c.verdict == "conflicting"])
+                      for r in runs if r.status in ("completed", "partial")]
+            metrics.reference = aggregate(scores)
+            metrics.reference["failed_cases"] = [r.case_id for r in runs if r.status not in ("completed", "partial")]
+    if records_out is not None:
+        records_out.extend([*single_runs, *multi_runs])
 
     summary_path: Path | None = None
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        model_label = (cfg.llm_model or "EVREN (otomatik model)") if mode == "live" else "offline-deterministic-fixed-sources"
+        model_label = (
+            (cfg.local_llm_model or "Local LLM (auto)") if cfg.llm_provider == "local_llm"
+            else (cfg.llm_model or "EVREN (otomatik model)")
+        ) if mode == "live" else "offline-deterministic-fixed-sources"
         summary_md = _render_summary_markdown(mode, model_label, single_m, multi_m)
         summary_path = output_dir / "eval_summary.md"
         summary_path.write_text(summary_md, encoding="utf-8")
@@ -211,13 +272,26 @@ def main() -> None:
     parser.add_argument("--mode", choices=["offline", "live"], default="offline")
     parser.add_argument("--output-dir", type=Path, default=Path("data/eval_output"))
     parser.add_argument("--human-scores", type=Path, default=None)
+    parser.add_argument("--provider", choices=["evren", "local_llm"], default=None)
+    parser.add_argument("--cases", default="", help="Virgülle ayrılmış vaka kimlikleri (ör. Q01,Q02)")
+    parser.add_argument("--dataset", choices=["k11", "k12"], default="k11")
+    parser.add_argument("--local-model", default=None, help="Yalnızca bu çalıştırma için yerel model (ör. qwen2.5:7b)")
     args = parser.parse_args()
 
     single_m, multi_m, summary_path = run_benchmark(
         mode=args.mode,
         output_dir=args.output_dir,
         human_scores_path=args.human_scores,
+        provider=args.provider,
+        case_ids=[c.strip() for c in args.cases.split(",") if c.strip()] or None,
+        dataset=args.dataset,
+        local_model=args.local_model,
     )
+    if multi_m.reference:
+        for label, m in (("Tek Ajan", single_m), ("Çok Ajan", multi_m)):
+            r = m.reference
+            print(f"{label} K12 -> kesinlik {r['factual_precision']}, olgu kapsamı {r['fact_recall']}, tuzak {r['trap_rate']}, "
+                  f"çelişki işareti {r['conflict_flag_rate']}, kaçınma {r['abstention_rate']}, token {m.total_tokens_reported}")
     print(f"Tek Ajan -> Tamamlanan: {single_m.completed_cases}/10, İddia: {single_m.total_claims}, Alıntı: {single_m.quote_match_rate}")
     print(f"Çok Ajan -> Tamamlanan: {multi_m.completed_cases}/10, İddia: {multi_m.total_claims}, Alıntı: {multi_m.quote_match_rate}")
     if summary_path:

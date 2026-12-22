@@ -251,7 +251,7 @@ def test_evren_evidence_input_budget_preserves_priority_and_reports_omissions():
         )
         for n in range(1, 5)
     ]
-    provider = RecordingProvider(AppConfig(max_llm_input_chars=2100))
+    provider = RecordingProvider(AppConfig(max_llm_input_chars=2700))
     for method in (
         lambda: provider.extract_claims("Örnek konu nedir?", "tr", 2, [], sources, chunks, []),
         lambda: provider.verify_claims("Örnek konu nedir?", "tr", 2, [], sources, chunks),

@@ -270,7 +270,9 @@ def test_v4_runs_migrate_without_losing_existing_reports(tmp_path):
     assert migrated.get("/api/settings").status_code == 200
     assert migrated.get(f"/api/runs/{run_id}").json()["report"]["key_facts"]
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 6
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 8
+    # Yükseltmeden önce mevcut veriler yedeklenir; hiçbir kayıt silinmez
+    assert list((tmp_path / "data/backups").glob("research_assistant.v*.db"))
 
 
 def test_running_stream_status_and_cooperative_cancel(tmp_path, monkeypatch):

@@ -2,8 +2,9 @@
 
 Türkçe veya İngilizce araştırma sorularını alt sorulara bölen, canlı web kaynaklarından kanıt toplayan, iddiaları birebir alıntılarla doğrulayan ve tüm geçmişi SQLite üzerinde saklayarak kurumsal **PDF / Markdown / JSON / ZIP** rapor üreten yerel web uygulamasıdır.
 
-- **Öne çıkan özellikler:** 7 düğümlü LangGraph akışı, çift sağlayıcı desteği (**EVREN uzak API** ve **cihaz içi Yerel LLM / Ollama**), deterministik alıntı ve kaynak doğrulama, 0–100 kalite puanlama, canlı SSE ilerleme takibi ve çevrimdışı demo modu.
-- **Belgeler:** [PR #1 Önce–Sonra Görselleri](docs/degisiklikler.md) · [Son Güncelleme ve Yerel LLM Doğrulama Raporu](docs/guncelleme-raporu.md)
+- **Öne çıkan özellikler:** 7 düğümlü LangGraph akışı, çift sağlayıcı desteği (**EVREN uzak API** ve **OpenAI uyumlu okul/yerel LLM API'si**), deterministik alıntı ve kaynak doğrulama, 0–100 kalite puanlama, canlı SSE ilerleme takibi ve çevrimdışı demo modu.
+- **Akademik platform (v7):** Web / Akademik / Hibrit kapsam (arXiv, Semantic Scholar, Crossref), paralel ajanlar (Web, Akademik, Teknik, Kanıt, Belgeler), PDF yükleme + yerel gömmelerle RAG, makale karşılaştırma tablosu, plan onayı (insan-döngüde), çelişki ve araştırma boşluğu analizi, iddia durum etiketleri, takip sohbeti, DOCX ve APA/IEEE akademik rapor, tek ajan / çok ajan değerlendirme paneli.
+- **Belgeler:** [Mimari ve diyagramlar](docs/ARCHITECTURE.md) · [v7 Uygulama, Test ve Kabul Raporu](docs/akademik-platform-raporu.md) · [Akademik kanıt derlemesi (Markdown)](docs/yapay-zeka-egitim-ozerklik-akademik-durustluk-derlemesi.md) / [DOCX](docs/yapay-zeka-egitim-ozerklik-akademik-durustluk-derlemesi.docx) · [PR #1 Önce–Sonra Görselleri](docs/degisiklikler.md)
 
 ---
 
@@ -13,18 +14,33 @@ Uygulama 7 düğümlü bir **LangGraph `StateGraph`** akışı üzerinde çalı�
 
 `Planner → Researcher → Analyst → Verifier → (koşullu Follow-up Planner) → Reporter → Quality Gate`
 
-Tüm veriler 12 tablolu yerel **SQLite** veritabanında (`data/research_assistant.db`) saklanır. Arayüz **FastAPI + HTML5/CSS3/Vanilla JS** ile sunulur (`http://127.0.0.1:8000`).
+Tüm veriler yerel **SQLite** veritabanında (şema v8; yükseltme öncesi otomatik yedek `data/backups/`) (`data/research_assistant.db`) saklanır. Arayüz **FastAPI + HTML5/CSS3/Vanilla JS** ile sunulur (`http://127.0.0.1:8000`).
 
 ### Çalışma Modları Arasındaki Farklar
 
 | Yol | Motor / Sağlayıcı | İnternet / API Anahtarı | Kullanım Amacı |
 |---|---|---|---|
 | **EVREN (Canlı Web)** | Uzak EVREN API (`/v1/chat/completions`) + Tavily | Gerekli (`EVREN_API_KEY`, `TAVILY_API_KEY`) | Yüksek kaliteli canlı web araştırması |
-| **Yerel LLM (On-Device)** | Cihaz içi sinir ağı (**Ollama**, LM Studio, llama.cpp vb.) | LLM anahtarı gerekmez; web araması için `TAVILY_API_KEY` | Kendi bilgisayarında yerel model çıkarımı |
+| **OpenAI uyumlu LLM (`local_llm`)** | Okul ağı sunucusu, Ollama, LM Studio veya llama.cpp | Sunucu gerektiriyorsa `LOCAL_LLM_API_KEY`; web araması için `TAVILY_API_KEY` | Yapılandırılan model sunucusunda çıkarım |
 | **Yerel Yedek (`local_fallback`)** | Kural tabanlı kanıt çıkarıcı | LLM kapalıyken `FALLBACK_POLICY=continue` ile | EVREN/Yerel LLM erişilemezse sınırlı kaliteyle devam |
 | **Demo (Çevrimdışı)** | Sabit kurgusal senaryolar (5 hazır örnek) | Gerekmez | İnternetsiz hızlı deneme ve sunum yedeği |
 
-> Not: `Yerel LLM (local_llm)` gerçek cihaz içi sinir ağı çıkarımıdır; kural tabanlı `local_fallback` ve sabit `Demo` modundan tamamen ayrıdır.
+> Not: `local_llm` OpenAI uyumlu bir API'ye bağlanır; sunucu aynı bilgisayarda veya okul ağında olabilir. Kural tabanlı `local_fallback` ve sabit `Demo` modundan ayrıdır. API yanıtındaki `metadata.result_kind` (`real` / `local_fallback` / `demo`) bu ayrımı taşır. Bu sağlayıcı için EVREN anahtarı gerekmez.
+
+### Araştırma kapsamı ve akademik özellikler
+
+| Özellik | Nasıl kullanılır | Not |
+|---|---|---|
+| **Kapsam: Web / Akademik / Hibrit** | Ana sayfada "Araştırma kapsamı" | Akademik: arXiv + Semantic Scholar + Crossref; hibrit: Tavily + akademik |
+| **Paralel ajanlar** | Planlayıcı seçer veya "Gelişmiş seçenekler → Ajanlar" | Eşzamanlılık: `SEARCH_CONCURRENCY`, `EVREN_CONCURRENCY`, `LOCAL_LLM_CONCURRENCY` |
+| **Plan onayı (HITL)** | "Başlamadan önce araştırma planını incele" kutusu | Alt soruları düzenle / ekle / sil, sonra onayla; işaretlenmezse otomatik mod |
+| **PDF + RAG** | Sol menü → *Yüklenen belgeler* | Gömme: Ollama `nomic-embed-text` (yoksa sözcüksel yedek); taranmış sayfalar için **isteğe bağlı yerel OCR** (`pip install -e ".[ocr]"`, yüklemede *OCR uygula*) |
+| **Makale karşılaştırma** | Rapor → *Makaleler ve karşılaştırma* | Her hücre kaynaktan birebir alıntıyla doğrulanır; CSV/JSON dışa aktarım |
+| **Doğrulama ve insan etiketi** | Rapor → *Doğrulama* | Verified / Partially Supported / Unsupported / Conflicting; kaynak güvenilirliği ayrı eksen |
+| **Çelişki ve boşluklar** | Rapor → *Çelişkiler ve boşluklar* | Boşluklar yalnızca incelenen kaynaklar içinde iddia edilir |
+| **Takip sohbeti** | Rapor → *Takip sohbeti* | Geçmiş SQLite'ta; gerekirse tek yeni arama |
+| **Akademik rapor** | Rapor → *Akademik dışa aktar* | DOCX veya Markdown, APA ya da IEEE; özet, yöntem, literatür, alt soruya göre bulgular, kanıt tablosu, tartışma, sınırlılıklar ve kaynakça |
+| **Değerlendirme** | Sol menü → *Değerlendirme* | Çevrimdışı simülasyon ile canlı sonuçlar ayrı; insan etiketleri ayrı tabloda |
 
 ---
 
@@ -37,7 +53,7 @@ Yeni bir bilgisayarda çalıştırmak için aşağıdakiler gerekir:
 3. **Canlı web araması için:** [Tavily](https://tavily.com) hesabı ve `TAVILY_API_KEY`.
 4. **Dil modeli için (en az biri):**
    - **Uzak API:** Savunma Sanayii Başkanlığı **EVREN** API anahtarı (`EVREN_API_KEY`), **veya**
-   - **Cihaz içi Yerel LLM:** [Ollama](https://ollama.com/download) (`v0.40+`, önerilen model: `qwen2.5:3b`, ~2 GB boş disk alanı). GPU (ör. NVIDIA CUDA) performansı artırır; CPU üzerinde de çalışır. İsterseniz LM Studio veya OpenAI-uyumlu başka bir yerel sunucu da bağlayabilirsiniz.
+   - **OpenAI uyumlu LLM:** Okul ağı API'si veya cihaz içi [Ollama](https://ollama.com/download) (`v0.40+`, örnek model: `qwen2.5:3b`). Sunucuya göre URL, model ve gerekiyorsa API anahtarını ayarlayın.
 5. **Linux'ta PDF dışa aktarımı için (yalnızca Linux):** Sistemde `DejaVu Sans` yazı tipi yüklü değilse dağıtımınızın paket yöneticisiyle kurun (ör. Ubuntu/Debian: `sudo apt install fonts-dejavu-core`). Windows ve macOS'ta yerleşik yazı tipleri (Segoe UI / Arial / Calibri) otomatik algılanır.
 
 ---
@@ -83,11 +99,20 @@ EVREN_MAX_OUTPUT_TOKENS=6000
 # Düşünen modellerde iç akıl yürütme; off yanıtları belirgin hızlandırır
 EVREN_THINKING=off
 
-# --- Yerel LLM (On-Device: Ollama, LM Studio, llama.cpp) ---
+# --- OpenAI uyumlu LLM (okul API'si veya cihaz içi sunucu) ---
 LOCAL_LLM_BASE_URL=http://127.0.0.1:11434/v1
 # Boş bırakılırsa kurulu ilk sohbet modeli otomatik seçilir (ör. qwen2.5:3b)
 LOCAL_LLM_MODEL=
 LOCAL_LLM_API_KEY=ollama
+# Düşünen yerel modellerde (ör. qwen3) akıl yürütme; off iken `reasoning_effort: none` gönderilir.
+# Açılırsa akıl yürütme çıktı bütçesini tüketip JSON yanıtını kesebilir.
+LOCAL_LLM_THINKING=off
+
+# Okul ağı API'si örneği: kendi adresinizi, modelinizi ve anahtarınızı girin.
+# LLM_PROVIDER=local_llm
+# LOCAL_LLM_BASE_URL=http://<sunucu-adresi>:4000/v1
+# LOCAL_LLM_MODEL=<model-kimliği>
+# LOCAL_LLM_API_KEY=<size-verilen-anahtar>
 
 # --- Web Araması ---
 TAVILY_API_KEY=
@@ -95,6 +120,19 @@ TAVILY_API_KEY=
 # --- Yedek Motor Politikası ---
 # Ana LLM kullanılamazsa: stop (durdur) veya continue (yerel kural tabanlı motorla devam et)
 FALLBACK_POLICY=stop
+
+# --- Akademik arama ve belge arama (RAG) — hepsi isteğe bağlı ---
+ACADEMIC_SOURCES=arxiv,semantic_scholar,crossref
+SEMANTIC_SCHOLAR_API_KEY=        # anahtarsız istekler sık 429 alır
+CROSSREF_MAILTO=                 # Crossref "polite pool" için iletişim adresi
+ACADEMIC_FETCH_FULLTEXT=0        # 1: erişilebilen arXiv tam metinlerini indir
+EMBEDDING_MODEL=nomic-embed-text # yerel Ollama gömme modeli (ollama pull nomic-embed-text)
+MAX_UPLOAD_MB=25
+MAX_PDF_PAGES=400
+OCR_MAX_PAGES=30                 # isteğe bağlı OCR yalnızca kullanıcı seçerse, en çok bu kadar sayfaya
+SEARCH_CONCURRENCY=3
+EVREN_CONCURRENCY=2
+LOCAL_LLM_CONCURRENCY=1
 ```
 
 **İsteğe bağlı bütçe ve sınır değişkenleri:**
@@ -119,7 +157,12 @@ FALLBACK_POLICY=stop
 
 ---
 
-## 5. Yerel LLM (Ollama — On-Device) Kurulumu ve Kullanımı
+## 5. OpenAI Uyumlu LLM ve İsteğe Bağlı Ollama Kurulumu
+
+Okul sunucusu kullanıyorsanız Ollama kurulumu gerekmez. `.env` içindeki `LLM_PROVIDER=local_llm`,
+`LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL` ve `LOCAL_LLM_API_KEY` değerlerini okul API'sine göre doldurun.
+Ayarlar ekranından bağlantıyı ve bağımsız çıkarımı test edin. Aşağıdaki adımlar yalnızca kendi bilgisayarında
+Ollama çalıştırmak isteyenler içindir.
 
 ### 1) Ollama Kurulumu
 
@@ -195,10 +238,19 @@ Açılan adresler:
 | `POST` | `/api/runs/{run_id}/cancel` · `/api/runs/{run_id}/retry-save` | Koşum durdurma ve başarısız kaydı yeniden deneme |
 | `GET` | `/api/runs/{run_id}/export/pdf` · `/export/md` · `/export/json` | Yönetici PDF, Markdown ve ham JSON dışa aktarımı |
 | `GET` | `/api/history/export.zip` | Tüm geçmişi ZIP olarak indirme |
+| `POST` | `/api/research/plan` | Plan önizleme (onaylı plan `approved_plan` ile `/api/research/stream`'e gönderilir) |
+| `GET` | `/api/academic/search` · `/api/academic/doi/{doi}` | Akademik arama ve DOI doğrulama |
+| `POST` / `GET` / `DELETE` | `/api/documents` · `/api/documents/{id}` · `/api/documents/{id}/pages/{n}` | PDF yükleme, listeleme, sayfa görüntüleme, silme |
+| `POST` | `/api/documents/ask` | Yüklenen belgelere kanıta dayalı soru |
+| `POST` / `GET` | `/api/runs/{id}/comparison` · `/comparison/export?format=csv\|json` | Makale karşılaştırma tablosu |
+| `GET` / `POST` / `DELETE` | `/api/runs/{id}/chat` | Takip sohbeti |
+| `GET` / `POST` | `/api/runs/{id}/labels` | İddialara insan etiketi |
+| `GET` | `/api/runs/{id}/export/docx?style=apa\|ieee` · `/export/academic-md` | Akademik rapor |
+| `GET` / `POST` | `/api/evaluations` | Tek ajan / çok ajan değerlendirmesi (çevrimdışı veya canlı) |
 
 ---
 
-## 8. Testler, Lint ve Değerlendirme (K11)
+## 8. Testler, Lint ve Değerlendirme (K11 / K12)
 
 ### Windows (PowerShell)
 ```powershell
@@ -206,7 +258,19 @@ $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m ruff check src tests app.py
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m p04_research.eval.runner --mode offline
+# Canlı, Yerel LLM ile seçili vakalar:
+.\.venv\Scripts\python.exe -m p04_research.eval.runner --mode live --provider local_llm --cases Q01,Q02,Q03
+# K12: 23 vakalık referans cevaplı set (yalnızca canlı); --local-model yalnızca bu koşu içindir, varsayılanı değiştirmez
+$env:P04_DB_PATH = "$env:TEMP\p04_eval.db"   # değerlendirmeyi ayrı veritabanında çalıştırın
+.\.venv\Scripts\python.exe -m p04_research.eval.runner --mode live --provider local_llm --dataset k12 --local-model qwen2.5:3b
 ```
+
+**K12 değerlendirme seti** (`src/p04_research/eval/benchmark_v2.py`): 23 vaka (6 kolay, 11 orta, 6 zor; 12 TR / 11 EN),
+45 doğrulanabilir referans olgu ve 20 tuzak (yanlış) ifade. Zor vakalar kaynaklar arası çelişki (3) ve kaynakta
+olmayan bilgi / kaçınma (3) senaryolarıdır. Puanlama (`reference_scoring.py`) dilden bağımsızdır: bir iddia,
+referans olgunun **tüm sayılarını** ve her terim grubundan bir kökü içeriyorsa doğru sayılır; tuzakla eşleşirse
+yanlıştır. Eski K11 ölçütü (Türkçe altın cümleyle sözcük örtüşmesi) karşılaştırma için korunur.
+Değerlendirme sayfasında veri seti ve **yalnızca o koşu için** yerel model seçilebilir.
 
 ### macOS ve Linux
 ```bash
@@ -217,7 +281,10 @@ PYTHONPATH=src python -m p04_research.eval.runner --mode offline
 
 Mevcut doğrulama durumu:
 - **Ruff:** `0` hata (`All checks passed!`)
-- **pytest:** `96/96` çevrimdışı test başarılı (yeni `tests/test_local_llm.py` dahil)
+- **pytest:** `262` test başarılı, `1` atlandı (2026-12-22)
+- Canlı uçtan uca sonuçlar ve EVREN / Ollama ayrımlı kabul tablosu: [docs/akademik-platform-raporu.md](docs/akademik-platform-raporu.md)
+- Kalite/güvenilirlik çalışması, K12 önce/sonra ve model karşılaştırması: [docs/kalite-guvenilirlik-raporu.md](docs/kalite-guvenilirlik-raporu.md)
+- Testler gerçek `data/research_assistant.db` dosyasına dokunmaz; dokunursa test oturumu başarısız olur.
 
 ---
 
@@ -249,10 +316,15 @@ src/p04_research/
     tavily_search.py            # Tavily web arama sağlayıcısı
     live_extractive.py          # ResilientLiveLLMProvider + yerel kanıt çıkarıcı
     mock_demo.py                # 5 çevrimdışı demo senaryosu
-  workflow/                     # LangGraph akışı, düğümler, rapor öğeleri, i18n
-  db/                           # 12 tablolu SQLite şeması, göçler ve repository
-  export/                       # Yönetici PDF (ReportLab) ve Markdown dışa aktarımı
+    academic_search.py          # arXiv / Semantic Scholar / Crossref + DOI doğrulama
+    llm_factory.py              # Sağlayıcıdan bağımsız LLM oluşturma
+  rag/                          # PDF doğrulama, parçalama, yerel gömme, hibrit arama
+  analysis/                     # Kanıt analizi, karşılaştırma, kanıta dayalı soru-cevap, sohbet
+  security/                     # Talimat enjeksiyonu koruması
+  workflow/                     # LangGraph akışı, düğümler, ajanlar, plan önizleme, i18n
+  db/                           # SQLite şeması (v7), yedekli göçler ve repository
+  export/                       # Yönetici PDF, Markdown, akademik Markdown/DOCX (APA/IEEE)
   eval/                         # K11 tek ajan vs. çok ajan değerlendirme koşucusu
-tests/                          # 96 otomatik çevrimdışı test
+tests/                          # 261 otomatik çevrimdışı test (+1 anahtar gerektiren canlı EVREN testi)
 docs/                           # Değişiklik raporları ve ekran görüntüleri
 ```

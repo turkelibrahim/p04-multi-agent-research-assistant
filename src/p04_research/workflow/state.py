@@ -59,3 +59,12 @@ class ResearchGraphState(TypedDict):
     quality_passed: bool
     research_quality: str
     report: FinalReport | None
+    # v7: çok ajanlı paralel araştırma ve insan-döngüde plan onayı
+    research_mode: str
+    active_agents: list[str]
+    agent_tasks: list[dict]
+    agent_summary: list[dict]
+    follow_up_agent: str | None
+    search_api_requests: int
+    plan_origin: str
+    approved_plan: dict | None

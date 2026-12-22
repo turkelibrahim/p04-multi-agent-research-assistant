@@ -3,7 +3,7 @@
 const main = document.querySelector("#workspace");
 const sidebar = document.querySelector("#sidebar");
 const state = {
-  config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren"},
+  config: null, draft: {question: "", mode: "demo", depth: "standard", language: "tr", llm_provider: "evren", options: {research_mode: "hybrid"}},
   runs: [], filter: "", run: null, route: "/", revision: 0, preset: null, parent: null,
 };
 const h = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
@@ -30,6 +30,7 @@ async function api(path, options) {
 function renderSidebar() {
   sidebar.setAttribute("aria-label", tr("Araştırma geçmişi", "Research history"));
   sidebar.innerHTML = `<a class="brand" href="#/"><img src="/static/logo.svg" width="34" height="34" alt="">${name()}</a>
+    ${typeof mainNav === "function" ? mainNav() : ""}
     <label>${tr("Geçmişte ara", "Search history")}<input id="history-search" type="search" value="${h(state.filter)}"></label>
     <div class="history" id="history-list"></div><div class="sidebar-footer">
       <a href="#/settings">${tr("Ayarlar", "Settings")}</a><div class="row" id="connection-summary"></div>
@@ -104,17 +105,30 @@ function renderHome() {
       <p id="form-error" class="bad" role="alert" hidden></p>
       <div class="row">
         ${select("mode", tr("Mod", "Mode"), [["live",tr("Canlı Web","Live Web")],["demo","Demo"]], d.mode)}
-        ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), [["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Yerel LLM (On-Device)","Local LLM (On-Device)")]], d.llm_provider || "evren")}
+        ${select("llm_provider", tr("Model sağlayıcısı", "LLM provider"), [["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]], d.llm_provider || "evren")}
         ${select("depth", tr("Derinlik", "Depth"), [["fast",tr("Hızlı","Fast")],["standard",tr("Standart","Standard")]], d.depth)}
         ${select("language", tr("Dil", "Language"), [["tr","Türkçe"],["en","English"]], d.language)}
+        ${select("research_mode", tr("Araştırma kapsamı", "Research scope"), [["web",tr("Web","Web")],["academic",tr("Akademik","Academic")],["hybrid",tr("Hibrit (Web + Akademik)","Hybrid (Web + Academic)")]], options.research_mode || "web")}
       </div>
+      <label class="check"><input type="checkbox" name="review_plan" ${d.review_plan ? "checked" : ""}>
+        ${tr("Başlamadan önce araştırma planını incele ve onayla","Review and approve the research plan before starting")}</label>
+      ${d.mode === "demo" && (options.research_mode || "web") !== "web" ? `<p class="muted"><small>${tr("Demo modu sabit web kaynaklarıyla çalışır; akademik/hibrit kapsam yalnızca canlı modda uygulanır.","Demo mode uses fixed web sources; academic/hybrid scope applies only in live mode.")}</small></p>` : ""}
       <details id="advanced" ${state.advancedOpen ? "open" : ""}><summary>${tr("Gelişmiş seçenekler", "Advanced options")}</summary>
         <div class="grid">
           ${select("source_priority", tr("Kaynak önceliği", "Source priority"), [["balanced",tr("Dengeli","Balanced")],["official",tr("Resmî","Official")],["academic",tr("Akademik","Academic")]], options.source_priority || "balanced")}
           <label>${tr("Başlangıç tarihi","Start date")}<input type="date" name="start_date" value="${h(options.start_date)}"></label>
           <label>${tr("Bitiş tarihi","End date")}<input type="date" name="end_date" value="${h(options.end_date)}"></label>
           <label>${tr("Hariç tutulacak alan adları","Excluded domains")}<input name="excluded_domains" value="${h(options.excluded_domains?.join(", "))}" placeholder="example.org"></label>
+          <label>${tr("Yayın yılı (başlangıç)","Publication year (from)")}<input type="number" name="year_from" min="1800" max="2100" value="${h(options.year_from)}"></label>
+          <label>${tr("Yayın yılı (bitiş)","Publication year (to)")}<input type="number" name="year_to" min="1800" max="2100" value="${h(options.year_to)}"></label>
+          <label>${tr("Dahil edilecek DOI'ler","DOIs to include")}<input name="included_dois" value="${h(options.included_dois?.join(", "))}" placeholder="10.1000/xyz123"></label>
+          <label>${tr("Hariç tutulacak URL'ler","URLs to exclude")}<input name="excluded_urls" value="${h(options.excluded_urls?.join(" "))}" placeholder="https://…"></label>
         </div>
+        <fieldset class="agent-pick"><legend>${tr("Ajanlar (boş bırakılırsa planlayıcı seçer)","Agents (planner chooses if left empty)")}</legend>
+          ${[["web","Web"],["academic",tr("Akademik","Academic")],["technical",tr("Teknik","Technical")],["evidence",tr("Kanıt","Evidence")]].map(([k,l]) =>
+            `<label class="check"><input type="checkbox" name="agents" value="${k}" ${(options.agents || []).includes(k) ? "checked" : ""}>${l}</label>`).join("")}
+        </fieldset>
+        <div id="doc-picker"></div>
         <small>${tr("Tarih aralığı, yayın tarihi bilinen web kaynaklarına uygulanır.", "The date range applies to web sources with a known publication date.")}</small>
       </details>
       <div class="row between"><small id="estimate" role="status"></small><button class="primary" type="submit">${tr("Araştırmayı başlat","Start research")}</button></div>
@@ -126,6 +140,7 @@ function renderHome() {
   updateQuestion();
   renderRecent();
   void estimate();
+  if (typeof fillDocPicker === "function") void fillDocPicker();
 }
 
 function updateQuestion() {
@@ -185,8 +200,10 @@ async function navigate() {
       ]);
       if (revision === state.revision) renderSettings(settings, catalog, localCatalog);
     } catch (error) { if (revision === state.revision) showError(error); }
+  } else if (typeof routeExtra === "function" && routeExtra(here, revision)) {
+    // ek sayfalar (belgeler, akademik arama, değerlendirme, plan onayı) academic.js içinde
   } else {
-    const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process))?$/);
+    const match = here.split("?")[0].match(/^\/run\/([^/]+)(?:\/(sources|evidence|process|papers|verification|gaps|chat))?$/);
     if (!match) return showError(new Error(tr("Sayfa bulunamadı.", "Page not found.")));
     const id = decodeURIComponent(match[1]);
     try {
@@ -302,7 +319,9 @@ function showRun(bundle, tab = "report") {
   const download = (ext, label) => bundle.persisted
     ? `<a class="button" href="${base + ext}">${label}</a>`
     : `<button type="button" disabled>${label}</button>`;
-  const tabs = [["report","Rapor","Report"],["sources","Kaynaklar","Sources"],["evidence","Kanıt zinciri","Evidence chain"],["process","Süreç ve kalite","Process and quality"]];
+  const tabs = [["report","Rapor","Report"],["sources","Kaynaklar","Sources"],["papers","Makaleler ve karşılaştırma","Papers and comparison"],
+    ["evidence","Kanıt zinciri","Evidence chain"],["verification","Doğrulama","Verification"],["gaps","Çelişkiler ve boşluklar","Conflicts and gaps"],
+    ["chat","Takip sohbeti","Follow-up chat"],["process","Süreç ve kalite","Process and quality"]];
   const fallback = m.used_local_fallback ? `<p class="warn alert" role="status"><strong>${tr("Sınırlı kalite","Limited quality")}</strong> ·
     ${h(m.fallback_reason)} <button type="button" data-rerun="model">${tr("Model ile yeniden çalıştır","Rerun with model")}</button></p>` : "";
   const budget = ["budget_exhausted","timeout"].includes(m.error_type);
@@ -328,6 +347,9 @@ function showRun(bundle, tab = "report") {
     <nav class="row report-nav" aria-label="${tr("Rapor bölümleri","Report sections")}">${tabs.map(([key,t,e])=>
       `<a class="button" href="${runLink(m.run_id,key==="report"?"":key)}" ${key===tab?'aria-current="page"':""}>${tr(t,e)}</a>`,
     ).join("")}<span class="nav-gap"></span>${download("pdf","PDF")}${download("md","Markdown")}
+    ${bundle.persisted ? `<details class="export-menu"><summary class="button">${tr("Akademik dışa aktar","Academic export")}</summary><div>
+      ${[["docx?style=apa","DOCX · APA"],["docx?style=ieee","DOCX · IEEE"],["academic-md?style=apa","Markdown · APA"],["academic-md?style=ieee","Markdown · IEEE"],["json","JSON"]]
+        .map(([p,l])=>`<a class="button" href="${base+p}">${l}</a>`).join("")}</div></details>` : ""}
     <button type="button" data-copy="report" ${bundle.persisted ? "" : "disabled"}>${tr("Kopyala","Copy")}</button>
     ${bundle.persisted ? `<button type="button" data-delete-run="${h(m.run_id)}">${tr("Sil","Delete")}</button>` : ""}</nav>
     <div id="report-panel"></div>`;
@@ -336,6 +358,7 @@ function showRun(bundle, tab = "report") {
   else if (tab === "sources" && typeof renderSources === "function") renderSources(bundle, panel);
   else if (tab === "evidence" && typeof renderEvidence === "function") renderEvidence(bundle, panel);
   else if (tab === "process" && typeof renderProcess === "function") renderProcess(bundle, panel);
+  else if (typeof renderExtraTab === "function") renderExtraTab(tab, bundle, panel);
 }
 
 async function copyText(value) {
@@ -345,12 +368,15 @@ async function copyText(value) {
   } catch { announce(tr("Panoya erişilemedi.","Clipboard access unavailable.")); }
 }
 
-function launchChild(question, model = false, same = false) {
+function launchChild(question, model = false, same = false, extraOptions = {}) {
   const bundle = state.run;
   const m = bundle.metadata;
+  const mode = model ? "live" : m.mode;
+  const options = mode === "live" && m.research_mode ? {research_mode:m.research_mode, ...extraOptions} : {...extraOptions};
   void startResearch({
-    question:question.slice(0,2000), mode:model?"live":m.mode, depth:same?m.depth:"standard",
+    question:question.slice(0,2000), mode, depth:same?m.depth:"standard",
     language:m.language, parent_run_id:bundle.persisted?m.run_id:null, require_model:model,
+    llm_provider:m.llm_provider || state.draft.llm_provider, options,
   });
 }
 
@@ -394,6 +420,17 @@ document.addEventListener("change", event => {
   const form = event.target.closest("#research");
   if (!form) return;
   const input = event.target;
+  if (input.name === "review_plan") { state.draft.review_plan = input.checked; return; }
+  if (input.name === "research_mode") {
+    (state.draft.options ||= {}).research_mode = input.value;
+    renderHome();
+    return;
+  }
+  if (["agents","document_ids"].includes(input.name)) {
+    state.advancedOpen = true;
+    (state.draft.options ||= {})[input.name] = [...form.querySelectorAll(`[name="${input.name}"]:checked`)].map(x => x.value);
+    return;
+  }
   if (["mode","depth","language","llm_provider"].includes(input.name)) {
     state.draft[input.name] = input.value;
     if (input.name === "language") {
@@ -407,7 +444,9 @@ document.addEventListener("change", event => {
   } else {
     state.advancedOpen = true;
     const options = state.draft.options ||= {};
-    options[input.name] = input.name === "excluded_domains" ? input.value.split(/[\s,]+/).filter(Boolean) : input.value || null;
+    options[input.name] = ["excluded_domains","included_dois","excluded_urls"].includes(input.name)
+      ? input.value.split(/[\s,]+/).filter(Boolean)
+      : ["year_from","year_to"].includes(input.name) ? (input.value ? Number(input.value) : null) : input.value || null;
   }
 });
 
@@ -439,6 +478,7 @@ const reasons = {
   social_context_only:["Yalnızca sosyal bağlam","Social context only"], personal_reviews:["Kişisel yorum","Personal review"],
   off_topic:["Konu dışı","Off topic"], off_topic_profile_or_guide:["İlgisiz profil veya rehber","Unrelated profile or guide"],
   inaccessible:["Erişilemedi","Inaccessible"], duplicate:["Kopya","Duplicate"], accepted:["Kabul edildi","Accepted"],
+  metadata_only:["Yalnızca üst veri (özet/metin yok)","Metadata only (no abstract/text)"], user_excluded:["Kullanıcı hariç tuttu","Excluded by user"],
 };
 const reasonLabel = key => reasons[key] ? tr(...reasons[key]) : key;
 let clockTimer;
@@ -581,7 +621,10 @@ document.addEventListener("submit", event => {
     document.querySelector("#question").focus();
     return;
   }
-  void startResearch({...state.draft, preset_key:state.draft.mode === "demo" ? state.preset : null});
+  const {review_plan, ...draft} = state.draft;
+  const payload = {...draft, preset_key:state.draft.mode === "demo" ? state.preset : null};
+  if (review_plan && typeof openPlanReview === "function") return void openPlanReview(payload);
+  void startResearch(payload);
 });
 
 document.addEventListener("click", async event => {
@@ -632,7 +675,8 @@ function renderSources(bundle, panel) {
     ${select("usage",tr("Kullanım","Use"),[["",tr("Tümü","All")],...Object.entries(useLabels).map(([key,label])=>[key,tr(...label)])],"")}
     ${select("type",tr("Tür","Type"),[["",tr("Tümü","All")],...types.map(type=>[type,sourceType(bundle.sources.find(s=>s.source_type===type))])],"")}
     ${select("order",tr("Sırala","Sort"),[["id",tr("Kaynak no","Source ID")],["relevance_score",tr("İlgililik","Relevance")],["credibility_score",tr("Güven","Credibility")]],"id")}
-    </form></div>
+    </form>${bundle.persisted ? `<div class="row"><button type="button" data-exclude-rerun>${tr("Seçilen kaynakları hariç tutarak yeniden çalıştır","Rerun excluding selected sources")}</button>
+    <small>${tr("İlk sütundaki kutularla kaynak seçin.","Select sources with the checkboxes in the first column.")}</small></div>` : ""}</div>
     <div class="split source-layout"><section class="card table-wrap" id="source-table"></section><section class="card" id="source-detail"></section></div>`;
   const filters = panel.querySelector("#source-filters");
   filters.addEventListener("change", ()=>fillSourceRows(bundle));
@@ -660,7 +704,8 @@ function fillSourceRows(bundle) {
       const label = use==="evidence" ? s.linked_claim_ids.length + " " + tr("iddiada kanıt","claims linked") :
         use==="excluded"?tr(...useLabels[use])+": "+reasonLabel(s.exclusion_reason):tr(...useLabels[use]);
       const method = sourceMethods[s.retrieval_method];
-      return `<tr><td>${h(s.source_id)}</td><td><button type="button" data-source="${h(s.source_id)}">${h(s.display_label)}</button><small>${h(s.domain)}</small></td>
+      const pick = /^https?:\/\//.test(s.url || "") ? `<input type="checkbox" data-exclude-url value="${h(s.url)}" aria-label="${h(tr("Hariç tut: ","Exclude: ")+s.display_label)}"> ` : "";
+      return `<tr><td>${pick}${h(s.source_id)}</td><td><button type="button" data-source="${h(s.source_id)}">${h(s.display_label)}</button><small>${h(s.domain)}</small></td>
         <td>${h(sourceType(s))}</td><td>${h(method ? tr(...method):s.retrieval_method)}</td>
         <td>${meter(s.relevance_score,tr("İlgililik","Relevance"))}</td>
         <td>${meter(s.credibility_score,tr("Güven","Credibility"))}</td><td>${tag(label,use==="excluded"?"bad":use==="evidence"?"good":"warn")}</td></tr>`;
@@ -826,6 +871,7 @@ function renderProcess(bundle, panel) {
     // Puanlı kalemler çubuklarda gösterildi; altta yalnızca ham ölçümler kalsın
     card(tr("Kalite kalemleri","Quality components"), `<ul>${bars}</ul>${qualityList(Object.fromEntries(Object.entries(quality).filter(([key]) => !(key in caps))))}
       ${initial ? `<p class="warn alert">${tr("İlk denetim","First quality check")} · ${h(initial.summary || initial.message)}</p>` : ""}`)+
+    (typeof agentSummaryCard === "function" ? agentSummaryCard(bundle) : "")+
     card(tr("Ajan süreleri","Agent durations"), `<dl class="quality-detail">${durations.map(([label,duration])=>`<div><dt>${label}</dt><dd>${duration} ms</dd></div>`).join("")}</dl>`)+
     card(tr("Arama turları","Search rounds"), rows ? `<div class="table-wrap"><table><thead><tr>
     ${[["Tur","Round"],["Sorgu","Query"],["Amaç","Purpose"],["Sonuç","Results"],["Kabul","Accepted"],["Hata","Error"]].map(([t,e])=>`<th>${tr(t,e)}</th>`).join("")}
@@ -863,11 +909,11 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
   main.innerHTML = `<h1>${tr("Ayarlar","Settings")}</h1><form id="settings-form">
     ${card(tr("Bağlantılar","Connections"),`<div class="grid">${health("llm","EVREN",settings.evren_key_mask)}
     ${health("search","Tavily",settings.tavily_key_mask)}</div>
-    <div class="row">${select("llm_provider",tr("Varsayılan LLM sağlayıcısı","Default LLM provider"),[["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Yerel LLM (On-Device)","Local LLM (On-Device)")]],settings.llm_provider || "evren")}
+    <div class="row">${select("llm_provider",tr("Varsayılan LLM sağlayıcısı","Default LLM provider"),[["evren",tr("EVREN (Uzak API)","EVREN (Remote API)")],["local_llm",tr("Okul LLM (OpenAI uyumlu)","School LLM (OpenAI compatible)")]],settings.llm_provider || "evren")}
     ${select("llm_model",tr("EVREN modeli","EVREN model"),models,settings.llm_model || "")}
     ${select("fallback_policy",tr("Yedek motor politikası","Fallback policy"),[["stop",tr("Durdur","Stop")],["continue",tr("Devam et ve uyar","Continue and warn")]],settings.fallback_policy)}</div>
     <small>${h(catalogNote)} ${tr("Sunucu","Server")}: ${h(settings.evren_base_url || "")}</small>
-    <hr><h3>${tr("Yerel LLM (On-Device / Ollama / LM Studio)","Local LLM (On-Device / Ollama / LM Studio)")}</h3>
+    <hr><h3>${tr("Okul LLM (OpenAI uyumlu API)","School LLM (OpenAI compatible API)")}</h3>
     <p id="health-local_llm" role="status">${h(settings.local_llm_health?.message || (settings.local_llm_health?.status === "ok" ? tr("Bağlı","Connected") + (settings.local_llm_health?.model ? ` (${settings.local_llm_health.model})` : "") : tr("Test edilmedi","Untested")))}</p>
     <div class="grid">
     <label>${tr("Yerel uç nokta (OpenAI uyumlu)","Local endpoint (OpenAI-compatible)")}<input name="local_llm_base_url" value="${h(settings.local_llm_base_url || "http://127.0.0.1:11434/v1")}"></label>
@@ -879,6 +925,15 @@ function renderSettings(settings, catalog = {models: []}, localCatalog = {models
     <input id="local-llm-prompt" value="${h(tr("Birebir alıntı doğrulaması halüsinasyonu nasıl azaltır? İki cümlede açıkla.","Briefly explain in two sentences how verbatim quote verification reduces LLM hallucination."))}"></label>
     <button type="button" data-local-llm-test>${tr("Bağımsız çıkarım testi çalıştır","Run independent inference test")}</button>
     <div id="local-llm-test-result" role="status"></div></div>`)}
+    ${card(tr("Akademik kaynaklar ve belge arama (RAG)","Academic sources and document search (RAG)"),`<div class="grid">
+    <div><p>${tr("Etkin akademik API'ler","Enabled academic APIs")}: <strong>${h((settings.academic_sources || []).join(", "))}</strong></p>
+    <label>${tr("Semantic Scholar API anahtarı (isteğe bağlı)","Semantic Scholar API key (optional)")}
+    <input type="password" name="semantic_scholar_api_key" autocomplete="new-password" placeholder="${h(settings.semantic_scholar_key_mask || "")}"></label>
+    <small>${tr("Anahtarsız istekler Semantic Scholar tarafından sıkça 429 (oran sınırı) ile reddedilir; arXiv ve Crossref anahtarsız çalışır.","Keyless requests are often rejected by Semantic Scholar with 429 (rate limit); arXiv and Crossref work without a key.")}</small></div>
+    <div><p>${tr("Yerel gömme modeli","Local embedding model")}: <strong>${h(settings.embedding_model || "—")}</strong></p>
+    <p>${tr("PDF boyut sınırı","PDF size limit")}: <strong>${h(settings.max_upload_mb)} MB</strong></p>
+    <p>${tr("Eşzamanlılık","Concurrency")}: ${tr("arama","search")} ${h(settings.concurrency?.search)} · EVREN ${h(settings.concurrency?.evren)} · ${tr("Yerel LLM","Local LLM")} ${h(settings.concurrency?.local_llm)}</p>
+    <small>${tr("Gömme modeli yerel Ollama sunucusunda yoksa sözcüksel (lexical) yedek gömme kullanılır ve bu durum belge kaydında belirtilir.","If the embedding model is unavailable on the local Ollama server, a lexical fallback embedding is used and recorded on the document.")}</small></div></div>`)}
     ${card(tr("Araştırma bütçesi","Research budget"),`<div class="grid">
     ${number("max_model_calls","Model çağrısı","Model calls",1,30)}
     ${number("max_search_calls_fast","Hızlı arama sınırı","Fast search limit",1,20)}

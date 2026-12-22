@@ -22,18 +22,30 @@ from p04_research.config import AppConfig
 from p04_research.models import (
     AnalystOutput,
     ClaimRecord,
+    DirectAnswerLLM,
     EvidenceChunk,
+    EvidenceRole,
     ExtractedClaimLLM,
+    PlannedSubQuestionLLM,
     PlannerOutput,
     ReporterSynthesisOutput,
     SourceRecord,
     SubQuestion,
+    SubQuestionStatus,
+    TranslationOutput,
+    VerdictStatus,
     VerificationRecord,
     VerifiedClaimLLM,
     VerifierOutput,
 )
 from p04_research.providers.base import ProviderError, UsageDelta
-from p04_research.verification_rules import extract_topic, normalize_whitespace_nfc, wants_detail
+from p04_research.security.prompt_guard import UNTRUSTED_CONTENT_RULE
+from p04_research.verification_rules import (
+    extract_topic,
+    faithful_translation,
+    normalize_whitespace_nfc,
+    wants_detail,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -44,7 +56,7 @@ _NON_CHAT_MARKERS = ("embed", "rerank", "whisper", "tts", "speech", "audio", "-v
 _MODEL_PREFERENCE = ("qwen", "deepseek", "glm", "gemma", "mimo", "llama", "mistral")
 _BUSY_HINTS = ("yoğun", "yogun", "dolu", "eşzamanlı", "eszamanli", "concurren", "busy", "overload", "capacity", "try again")
 _FORMAT_MODES = ("json_schema", "json_object", "none")
-_THINKING_ERROR_HINTS = ("chat_template_kwargs", "enable_thinking")
+_THINKING_ERROR_HINTS = ("chat_template_kwargs", "enable_thinking", "reasoning_effort")
 _FORMAT_ERROR_HINTS = ("response_format", "json_schema", "json_object", "guided", "structured", "not supported", "unsupported")
 _MODEL_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
@@ -105,6 +117,112 @@ def _error_text(resp: httpx.Response) -> str:
         return resp.text[:300]
 
 
+def _enum(values) -> str:
+    return "|".join(dict.fromkeys(v.value for v in values))
+
+
+def _role_examples() -> dict[type, str]:
+    """Ajan rolleri için şema yerine kısa JSON örneği (enum değerleri modelden üretilir, elle kopyalanmaz)."""
+    verdicts, roles, statuses = _enum(VerdictStatus), _enum(EvidenceRole), _enum(SubQuestionStatus)
+    examples = {
+        PlannerOutput: {
+            "plan_summary": "...", "research_purpose": "...", "timeframe": "...", "key_concepts": ["..."],
+            "sub_questions": [{"sq_id": "SQ1", "text": "...", "search_intent": "...", "required_evidence": "...",
+                               "assigned_agents": ["web"]}],
+            "initial_queries": ["..."],
+        },
+        AnalystOutput: {"claims": [{
+            "claim_id": "C1", "sq_id": "SQ1", "statement": "...", "initial_source_id": "S1", "initial_chunk_id": "E1",
+            "initial_quote": "<exact substring of the chunk>", "initial_quote_language": "en", "explanatory_note": None,
+        }]},
+        VerifierOutput: {"verifications": [{
+            "claim_id": "C1", "verdict": verdicts, "rationale": "<one sentence>", "missing_info": None,
+            "follow_up_query": None, "causation_warning": None,
+            "evidence_items": [{"source_id": "S1", "chunk_id": "E1", "quote": "<exact substring of the chunk>",
+                                "role": roles}],
+        }]},
+        DirectAnswerLLM: {"short_answer": "<2-4 sentences, each ending with [S#]>"},
+        TranslationOutput: {"items": [{"index": 0, "text": "..."}]},
+        ReporterSynthesisOutput: {
+            "title": "...", "short_answer": "...", "key_facts": [{"label": "...", "value": "...", "source_ids": ["S1"]}],
+            "timeline": [{"date": "...", "event": "...", "source_ids": ["S1"]}],
+            "follow_up_questions": [{"label": "...", "value": "...", "source_ids": []}], "related_topics": [],
+            "sub_question_updates": [{"sq_id": "SQ1", "status": statuses}], "open_questions": ["..."],
+            "limitations_summary": None, "overall_assessment": "...",
+        },
+    }
+    return {model: json.dumps(example, ensure_ascii=False, separators=(",", ":")) for model, example in examples.items()}
+
+
+_ROLE_EXAMPLES: dict[type, str] = {}
+
+
+def structured_output_instruction(model: type[BaseModel]) -> str:
+    """Sistem istemine eklenecek çıktı biçimi talimatı.
+
+    Dört ajan rolü için tam JSON Şeması (~1,4 bin karakter) yerine alan adlarını ve izinli değerleri gösteren kısa
+    bir örnek gönderilir: yerel modeller json_object modunda şemayı yalnızca ipucu olarak kullanır; EVREN
+    json_schema modunda şema zaten response_format içinde ayrıca gider. Diğer modeller (ör. tek ajan karşılaştırma
+    tabanı) değişmeden tam şemayı alır.
+    """
+    if not _ROLE_EXAMPLES:
+        _ROLE_EXAMPLES.update(_role_examples())
+    example = _ROLE_EXAMPLES.get(model)
+    if example is not None:
+        return ("Respond ONLY with one JSON object shaped like this example (a|b means pick one value; "
+                "null fields may be omitted). No markdown, no code fences, no commentary.\nExample: " + example)
+    return ("Respond ONLY with one JSON object that matches this JSON Schema. "
+            "No markdown, no code fences, no commentary.\nJSON Schema: "
+            + json.dumps(model.model_json_schema(), ensure_ascii=False, separators=(",", ":")))
+
+
+def _salvage_plan(obj: dict) -> PlannerOutput | None:
+    """Plan yanıtında tek bir alan bozuksa geçerli alt soruları korur; sorgu yoksa alt soru metinlerini kullanır.
+
+    Hiçbir olgu üretmez: yalnızca modelin kendi alt soruları ve sorguları yeniden düzenlenir.
+    """
+    raw_sqs = obj.get("sub_questions") if isinstance(obj, dict) else None
+    if not isinstance(raw_sqs, list):
+        return None
+    sqs = []
+    for raw in raw_sqs:
+        if isinstance(raw, dict) and isinstance(raw.get("assigned_agents"), str):
+            raw = {**raw, "assigned_agents": [raw["assigned_agents"]]}
+        try:
+            sqs.append(PlannedSubQuestionLLM.model_validate(raw))
+        except ValidationError:
+            continue
+    if not sqs:
+        return None
+    queries = [q for q in (obj.get("initial_queries") or []) if isinstance(q, str) and q.strip()]
+    return PlannerOutput(
+        plan_summary=str(obj.get("plan_summary") or sqs[0].text)[:600],
+        sub_questions=sqs,
+        initial_queries=queries or [sq.text for sq in sqs[:2]],
+        key_concepts=[k for k in (obj.get("key_concepts") or []) if isinstance(k, str)],
+    )
+
+
+def compact_claim_verdicts(claims: list[ClaimRecord], verifications: list[VerificationRecord],
+                           limit: int | None = None, max_chars: int | None = None) -> list[dict]:
+    """Raporlayıcı için iddia ve nihai kararı tek, kısa kayıtta birleştirir (alıntısız)."""
+    final = {v.claim_id: v for v in verifications if v.is_final}
+    out: list[dict] = []
+    for c in claims:
+        v = final.get(c.claim_id)
+        if v is None:
+            continue
+        sids = list(dict.fromkeys([ev.source_id for ev in v.evidence_items] or [c.initial_source_id]))
+        item = {"claim_id": c.claim_id, "sq_id": c.sq_id,
+                "statement": c.statement[:max_chars] if max_chars else c.statement,
+                "verdict": v.verdict.value, "source_ids": sids,
+                "rationale": (v.rationale or "")[:max_chars] if max_chars else (v.rationale or "")}
+        if v.single_source_warning:
+            item["single_source"] = True
+        out.append(item)
+    return out[:limit] if limit else out
+
+
 class EvrenLLMProvider:
     """EVREN sohbet API'si üzerinden dört ajan rolünü yapılandırılmış Pydantic çıktıyla çalıştırır."""
 
@@ -124,6 +242,8 @@ class EvrenLLMProvider:
         self._pinned = bool(config.llm_model)
         self._busy_models: set[str] = set()
         self._send_thinking_switch = not config.evren_thinking
+        # Eşzamanlı istek sınırı sağlayıcıya göre yapılandırmadan gelir (EVREN hesap sınırı / yerel donanım)
+        self.parallel_workers = config.llm_concurrency(self.engine_name)
 
     # Yoğunlukta bekleme süreleri (sn); testlerde sıfırlanabilir
     busy_delays: tuple[float, ...] = (3.0, 8.0, 15.0)
@@ -256,7 +376,7 @@ class EvrenLLMProvider:
         ):
             return True
         if code == 401:
-            raise ProviderError("auth_error", "EVREN API anahtarı geçersiz veya süresi dolmuş (HTTP 401).", False)
+            raise ProviderError("auth_error", f"{self.provider_label} API anahtarı geçersiz veya süresi dolmuş (HTTP 401).", False)
         if code == 403:
             if any(w in lowered for w in ("şart", "sart", "terms")):
                 raise ProviderError(
@@ -265,23 +385,23 @@ class EvrenLLMProvider:
                     "şartları okuyup onaylayın.",
                     False,
                 )
-            raise ProviderError("auth_error", f"EVREN erişim izni reddedildi (HTTP 403). {detail}".strip(), False)
+            raise ProviderError("auth_error", f"{self.provider_label} erişim izni reddedildi (HTTP 403). {detail}".strip(), False)
         if code == 404:
             raise ProviderError(
                 "api_error",
-                f"EVREN modeli bulunamadı: '{self._model}'. Ayarlardan geçerli bir model seçin (HTTP 404).",
+                f"{self.provider_label} modeli bulunamadı: '{self._model}'. Ayarlardan geçerli bir model seçin (HTTP 404).",
                 False,
             )
         if code == 429:
             kind = "quota_error" if any(w in lowered for w in ("quota", "kota", "credit", "kredi", "balance", "bakiye")) else "rate_limit"
             raise ProviderError(
                 "quota_error",
-                f"EVREN HTTP 429 ({'kota/kredi' if kind == 'quota_error' else 'hız sınırı'}): {detail or 'istek sınırı aşıldı.'}",
+                f"{self.provider_label} HTTP 429 ({'kota/kredi' if kind == 'quota_error' else 'hız sınırı'}): {detail or 'istek sınırı aşıldı.'}",
                 retryable=kind == "rate_limit",
             )
         if code >= 500:
-            raise ProviderError("network_error", f"EVREN sunucusu geçici hata döndürdü (HTTP {code}).", True)
-        raise ProviderError("api_error", f"EVREN isteği reddedildi (HTTP {code}): {detail}", False)
+            raise ProviderError("network_error", f"{self.provider_label} sunucusu geçici hata döndürdü (HTTP {code}).", True)
+        raise ProviderError("api_error", f"{self.provider_label} isteği reddedildi (HTTP {code}): {detail}", False)
 
     # --- Yapılandırılmış çağrı ----------------------------------------------------
 
@@ -318,14 +438,10 @@ class EvrenLLMProvider:
     ) -> tuple[TModel, UsageDelta]:
         client = self._http()
         model = self.model_name()
-        schema_text = json.dumps(text_format.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         messages: list[dict] = [
             {
                 "role": "system",
-                "content": (
-                    f"{system_prompt}\n\nRespond ONLY with one JSON object that matches this JSON Schema. "
-                    "No markdown, no code fences, no commentary.\nJSON Schema: " + schema_text
-                ),
+                "content": f"{system_prompt}\n\n{UNTRUSTED_CONTENT_RULE}\n\n{structured_output_instruction(text_format)}",
             },
             {"role": "user", "content": user_payload},
         ]
@@ -447,17 +563,37 @@ class EvrenLLMProvider:
                     # A small model can add one incomplete claim to an otherwise
                     # useful batch. Keep only claims that satisfy the contract;
                     # the workflow still checks their source and chunk IDs.
-                    if text_format is not AnalystOutput or not isinstance(content_obj.get("claims"), list):
+                    # The same applies to one malformed verdict in a verifier batch:
+                    # salvage the valid items, the rest are re-asked or stay unverified.
+                    salvage = {AnalystOutput: ("claims", ExtractedClaimLLM),
+                               VerifierOutput: ("verifications", VerifiedClaimLLM)}.get(text_format)
+                    if text_format is PlannerOutput:
+                        parsed = _salvage_plan(content_obj)
+                        if parsed is None:
+                            raise
+                        salvage = None
+                    elif salvage is None or not isinstance(content_obj.get(salvage[0]), list):
                         raise
-                    valid_claims = []
-                    for raw_claim in content_obj["claims"]:
+                    valid_items = [] if salvage else None
+                    for raw_item in (content_obj[salvage[0]] if salvage else []):
                         try:
-                            valid_claims.append(ExtractedClaimLLM.model_validate(raw_claim))
+                            valid_items.append(salvage[1].model_validate(raw_item))
                         except ValidationError:
-                            continue
-                    if not valid_claims:
-                        raise
-                    parsed = AnalystOutput(claims=valid_claims)
+                            # Küçük modeller bazen yalnızca ifadeyi yazıp kaynak/parça/alıntıyı atlıyor.
+                            # Bu alanlar boş bırakılır; iş akışı iddiayı gerçek bir kaynak cümlesine
+                            # sabitleyemezse iddia elenir (hiçbir alıntı uydurulmaz).
+                            if salvage[1] is ExtractedClaimLLM and isinstance(raw_item, dict) and raw_item.get("statement"):
+                                try:
+                                    valid_items.append(ExtractedClaimLLM.model_validate({
+                                        "initial_source_id": "", "initial_chunk_id": "", "initial_quote": "",
+                                        **{k: v for k, v in raw_item.items() if v is not None},
+                                    }))
+                                except ValidationError:
+                                    pass
+                    if salvage:
+                        if not valid_items:
+                            raise
+                        parsed = text_format(**{salvage[0]: valid_items})
             except (ValueError, ValidationError) as exc:
                 if allow_retry and not repair_used:
                     repair_used = True
@@ -504,7 +640,19 @@ class EvrenLLMProvider:
             f"Depth: '{depth}'. Generate 3 to 6 distinct, measurable, non-duplicate sub-questions (SQ1..SQ6) "
             f"with search_intent and required_evidence, and at most {max_initial_queries} concise web search queries.\n"
             "Identify research_purpose, timeframe, and key_concepts. Use topic in search queries. "
-            "If detailed is true, use at least five distinct subquestions. Do not include request phrasing in queries."
+            "If detailed is true, use at least five distinct subquestions. Do not include request phrasing in queries.\n"
+            "Stay strictly within the scope of the question: every sub-question must help answer it; no tangential topics.\n"
+            "SQ1 MUST ask the user's question itself, directly and answerably (fix obvious typos). "
+            "If the question rests on a doubtful premise (e.g. asks which country a city is the capital of), "
+            "SQ1 must check that premise.\n"
+            f"Write sub-questions, search_intent and queries in the question's own language ('{language}').\n"
+            "Write every sub-question as a concrete question ending with '?'. Never write task phrases such as "
+            "'research on X', 'X'in incelenmesi', 'araştırma yapmak' in sub-questions, search_intent or queries.\n"
+            "Every search query must name the topic explicitly; if the question defines an acronym, e.g. "
+            "'small language models (SLM)', write the expansion in queries, never the acronym alone.\n"
+            "Be concise: plan_summary at most 2 sentences; search_intent, required_evidence and research_purpose at most 12 words each.\n"
+            "For each sub-question optionally set assigned_agents from: web (general web), academic (scholarly papers), "
+            "technical (specifications, documentation, benchmarks), evidence (statistics, measured outcomes)."
         )
         payload = json.dumps({"question": question, "topic": extract_topic(question), "detailed": wants_detail(question), "language": language, "depth": depth}, ensure_ascii=False)
         return self._parse_structured(system, payload, PlannerOutput)
@@ -521,14 +669,16 @@ class EvrenLLMProvider:
             return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
         def source_metadata(source: SourceRecord) -> dict:
-            return {
+            meta = {
                 "source_id": source.source_id,
                 "title": source.title,
                 "publisher": source.publisher,
                 "published_date": source.published_date or "Unknown",
                 "language": source.language,
-                "duplicate_of_source_id": source.duplicate_of_source_id,
             }
+            if source.duplicate_of_source_id:
+                meta["duplicate_of_source_id"] = source.duplicate_of_source_id
+            return meta
 
         sources_by_id = {source.source_id: source for source in sources}
         round_no = fields["round_no"]
@@ -540,6 +690,8 @@ class EvrenLLMProvider:
             key=lambda chunk: (
                 chunk.round_no != round_no,
                 chunk.chunk_id not in required,
+                not bool(sources_by_id[chunk.source_id].academic and
+                         sources_by_id[chunk.source_id].academic.doi in self.config.research_options.included_dois),
                 -sources_by_id[chunk.source_id].relevance_score,
                 -sources_by_id[chunk.source_id].credibility_score,
                 chunk.chunk_id,
@@ -563,10 +715,10 @@ class EvrenLLMProvider:
             new_source = chunk.source_id not in selected_sources
             if new_source:
                 fields["sources"].append(source_metadata(sources_by_id[chunk.source_id]))
-            chunk_dict = chunk.model_dump()
-            if self.max_chunk_chars_override and len(chunk_dict.get("excerpt_text", "")) > self.max_chunk_chars_override:
+            # Modelin ihtiyaç duyduğu alanlar yalnızca kimlikler ve metin; tur/uzunluk/sorgu meta verisi gönderilmez
+            chunk_dict = {"chunk_id": chunk.chunk_id, "source_id": chunk.source_id, "excerpt_text": chunk.excerpt_text}
+            if self.max_chunk_chars_override and len(chunk_dict["excerpt_text"]) > self.max_chunk_chars_override:
                 chunk_dict["excerpt_text"] = chunk_dict["excerpt_text"][: self.max_chunk_chars_override]
-                chunk_dict["char_count"] = len(chunk_dict["excerpt_text"])
             fields["chunks"].append(chunk_dict)
             candidate = encode(fields)
             if len(candidate) <= cap:
@@ -615,12 +767,15 @@ class EvrenLLMProvider:
             return [chunks]
         source_ids.sort(key=lambda sid: (
             not any(c.round_no == round_no for c in usable if c.source_id == sid),
+            not bool(by_id[sid].academic and
+                     by_id[sid].academic.doi in self.config.research_options.included_dois),
             -by_id[sid].relevance_score, -by_id[sid].credibility_score, sid,
         ))
-        groups: list[list[EvidenceChunk]] = [[], []]
-        sizes = [0, 0]
+        group_count = min(4, max(2, (len(source_ids) + 5) // 6))
+        groups: list[list[EvidenceChunk]] = [[] for _ in range(group_count)]
+        sizes = [0] * group_count
         for sid in source_ids:
-            target = 0 if sizes[0] <= sizes[1] else 1
+            target = min(range(group_count), key=lambda i: sizes[i])
             members = [c for c in usable if c.source_id == sid]
             groups[target].extend(members)
             sizes[target] += sum(len(c.excerpt_text) for c in members)
@@ -644,13 +799,18 @@ class EvrenLLMProvider:
             "- Do not repeat facts already present in existing_claims.\n"
             "- initial_source_id and initial_chunk_id MUST exist in the provided list.\n"
             "- initial_quote MUST be an EXACT verbatim substring of the referenced chunk's excerpt_text in its original language. Keep quotes short (one sentence).\n"
-            f"- Output statements in '{language}', at most 30 words each; if source quote is in a different language, keep initial_quote verbatim and optionally add explanatory_note in '{language}'.\n"
-            "- Return at most 6 of the most informative claims, covering different sub_questions."
+            "- The statement must say ONLY what initial_quote says: no background knowledge, no added context, entities or dates.\n"
+            "- Copy numbers, units and dates exactly as in the quote; keep hedges such as 'about', 'approximately', 'may', 'yaklaşık', 'olabilir'.\n"
+            "- If two sources give different values for the same thing, extract BOTH as separate claims; never pick one.\n"
+            f"- ALWAYS write statement in '{language}' even when the quote is in another language (translate faithfully); keep initial_quote verbatim and optionally add explanatory_note in '{language}'. At most 30 words.\n"
+            "- One claim per distinct fact (each date, number, name or measurement). If the question asks several things "
+            "(e.g. when AND how tall), extract a separate claim for each part that the chunks answer.\n"
+            "- Prefer facts that directly answer the question; cover every sub_question that has evidence. Return at most 6 claims."
         )
         base_fields = {
             "question": question,
             "round_no": round_no,
-            "sub_questions": [sq.model_dump() for sq in sub_questions],
+            "sub_questions": [{"sq_id": sq.sq_id, "text": sq.text} for sq in sub_questions],
             "existing_claims": [{"claim_id": c.claim_id, "statement": c.statement} for c in existing_claims],
         }
 
@@ -672,9 +832,10 @@ class EvrenLLMProvider:
         for result, _ in results:
             for claim in result.claims:
                 quote_key = normalize_whitespace_nfc(claim.initial_quote)
-                if quote_key in seen_quotes:
+                if quote_key and quote_key in seen_quotes:
                     continue
-                seen_quotes.add(quote_key)
+                if quote_key:
+                    seen_quotes.add(quote_key)
                 merged.append(claim.model_copy(update={"claim_id": f"C{next_id}"}))
                 next_id += 1
         return AnalystOutput(claims=merged), self._merge_usage([usage for _, usage in results])
@@ -696,8 +857,13 @@ class EvrenLLMProvider:
             "2. Estimates/speculation ('may have doubled', 'olabilir') are NOT 'supported' -> mark 'insufficient' and produce missing_info + follow_up_query.\n"
             "3. 'supported': stored verbatim quote confirms exact claim scope, period, unit, and direction.\n"
             "4. 'contradicted': clear stored measurement shows opposite/incompatible fact.\n"
-            "5. 'conflicting': at least TWO independent sources (not duplicate_of_source_id) disagree for same scope and period.\n"
+            "5. 'conflicting': at least TWO independent sources (not duplicate_of_source_id) disagree for same scope and period. "
+            "Before marking 'supported', check whether another source's chunk gives a different value for the same quantity; "
+            "if so use 'conflicting' and cite both quotes.\n"
+            "5b. A faithful translation or paraphrase of the quote with identical numbers, units and scope is 'supported'.\n"
             "6. Flag observational correlation vs causation in causation_warning.\n"
+            "6b. Judge support only (does the excerpt state the claim?); do not mark a claim insufficient merely "
+            "because it does not fully answer the research question.\n"
             "7. Every evidence_items[*].quote MUST be an EXACT verbatim substring of the referenced chunk_id.\n"
             "BREVITY: rationale is ONE sentence of at most 25 words; missing_info at most 20 words; "
             "at most 2 evidence_items per claim with short quotes.\n"
@@ -714,7 +880,11 @@ class EvrenLLMProvider:
                         f"Return exactly {len(ids)} verifications, one per claim_id: {', '.join(ids)}. "
                         "Never skip one; use 'insufficient' when evidence is weak."
                     )
-                body["claims"] = [c.model_dump(exclude={"initial_quote"}) for c in batch]
+                body["claims"] = [
+                    {"claim_id": c.claim_id, "sq_id": c.sq_id, "statement": c.statement,
+                     "initial_source_id": c.initial_source_id, "initial_chunk_id": c.initial_chunk_id}
+                    for c in batch
+                ]
                 payload, omitted = self._bounded_evidence_payload(
                     system,
                     body,
@@ -754,6 +924,24 @@ class EvrenLLMProvider:
         verifications = [verdicts[c.claim_id] for c in claims if c.claim_id in verdicts]
         return VerifierOutput(verifications=verifications), self._merge_usage([usage for _, usage in results])
 
+    def translate_statements(self, statements: list[str], language: str) -> tuple[list[str | None], UsageDelta]:
+        """İddia metinlerini rapor diline sadıkça çevirir. Sayısı/kısaltması değişen çeviri reddedilir (None)."""
+        if not statements:
+            return [], UsageDelta(model_calls=0)
+        target = "Turkish" if language == "tr" else "English"
+        system = (
+            f"Translate each item faithfully into {target}. Keep every number, unit, date, name and acronym exactly; "
+            "keep hedges such as 'about', 'may'. Do not add, explain or drop anything. One output item per input index."
+        )
+        payload = json.dumps({"items": [{"index": i, "text": t} for i, t in enumerate(statements)]},
+                             ensure_ascii=False, separators=(",", ":"))
+        out, usage = self._parse_structured(system, payload, TranslationOutput)
+        result: list[str | None] = [None] * len(statements)
+        for item in out.items:
+            if 0 <= item.index < len(statements) and item.text.strip():
+                result[item.index] = faithful_translation(statements[item.index], item.text.strip(), language)
+        return result, usage
+
     def synthesize_report(
         self,
         question: str,
@@ -771,19 +959,21 @@ class EvrenLLMProvider:
             "- If two independent sources conflict ('conflicting'), do NOT state a definitive winner in short_answer; explain both sides.\n"
             "- Never present 'insufficient' or 'contradicted' claims as verified facts.\n"
             "- If nothing is supported, state that clearly.\n"
+            "- Use ONLY the claims given; never add background knowledge, numbers or dates that are not in a supported claim.\n"
+            "- If the question asks about something the claims do not cover (e.g. a future year or a missing metric), "
+            "say so explicitly in the first sentence and only then give related verified context, labelled as context.\n"
             "- short_answer: 3-5 sentences, start with the direct answer, each sentence adds a DIFFERENT fact; "
             "never restate the same fact (e.g. location) twice."
         )
         system += (" Populate key_facts, timeline, follow_up_questions and related_topics with source_ids. "
                    "Copy concrete values and timeline text from supported findings only.")
-        final_vers = [v.model_dump() for v in verifications if v.is_final]
         payload = json.dumps(
             {
                 "question": question,
                 "language": language,
-                "sub_questions": [sq.model_dump() for sq in sub_questions],
-                "claims": [c.model_dump() for c in claims],
-                "final_verifications": final_vers,
+                "sub_questions": [{"sq_id": sq.sq_id, "text": sq.text} for sq in sub_questions],
+                # İddia + nihai karar tek kayıtta; alıntılar raporlayıcıya gerekmez (kanıt bağlantıları ayrıca korunur)
+                "claims": compact_claim_verdicts(claims, verifications),
                 "sources": [
                     {
                         "source_id": s.source_id,
@@ -795,5 +985,6 @@ class EvrenLLMProvider:
                 ],
             },
             ensure_ascii=False,
+            separators=(",", ":"),
         )
         return self._parse_structured(system, payload, ReporterSynthesisOutput)

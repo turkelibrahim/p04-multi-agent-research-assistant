@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 8
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -207,6 +207,102 @@ CREATE TABLE IF NOT EXISTS run_events (
 """
 
 
+V7_DDL = """
+CREATE TABLE IF NOT EXISTS documents (
+    document_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    text_pages INTEGER NOT NULL DEFAULT 0,
+    empty_pages_json TEXT NOT NULL DEFAULT '[]',
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    embedding_model TEXT NOT NULL DEFAULT '',
+    embedding_kind TEXT NOT NULL DEFAULT 'lexical',
+    embedding_dim INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ready',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    document_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    page_number INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    char_start INTEGER NOT NULL DEFAULT 0,
+    embedding BLOB,
+    injection_flags_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (document_id, chunk_index),
+    FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES research_runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_chat_run ON chat_messages(run_id, id);
+
+CREATE TABLE IF NOT EXISTS paper_comparisons (
+    run_id TEXT PRIMARY KEY,
+    comparison_json TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES research_runs(run_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS eval_results (
+    eval_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_name TEXT NOT NULL DEFAULT '',
+    is_simulated INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL,
+    records_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS human_labels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
+    label TEXT NOT NULL CHECK(label IN ('correct', 'incorrect', 'unsure')),
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (run_id, claim_id),
+    FOREIGN KEY (run_id) REFERENCES research_runs(run_id) ON DELETE CASCADE
+);
+"""
+
+
+def backup_before_migration(db_path: Path, target_version: int) -> Path | None:
+    """Şema yükseltmesinden önce mevcut veritabanının zaman damgalı yedeğini alır (veri silinmez)."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return None
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        try:
+            row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        except sqlite3.Error:
+            return None
+    current = row[0] if row and row[0] is not None else 0
+    if current >= target_version:
+        return None
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    target = backup_dir / f"{db_path.stem}.v{current}.{stamp}.db"
+    with closing(sqlite3.connect(str(db_path))) as src, closing(sqlite3.connect(str(target))) as dst:
+        src.backup(dst)
+    return target
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
@@ -291,9 +387,11 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
 
 def init_db(db_path: Path) -> None:
     """Veritabanı tablolarını oluşturur ve şemayı günceller."""
+    backup_before_migration(db_path, CURRENT_SCHEMA_VERSION)
     with closing(get_connection(db_path)) as conn:
         with conn:
             conn.executescript(SCHEMA_DDL)
+            conn.executescript(V7_DDL)
             _migrate_v1_to_v2(conn)
             conn.execute("BEGIN IMMEDIATE")
             _ensure_column(conn, "sources", "exclusion_reason", "TEXT")
@@ -302,6 +400,17 @@ def init_db(db_path: Path) -> None:
             _ensure_column(conn, "research_runs", "quality_score", "INTEGER")
             _ensure_column(conn, "research_runs", "llm_engine", "TEXT")
             _ensure_column(conn, "research_runs", "fallback_reason", "TEXT")
+            # v7: akademik / hibrit mod, plan onayı, kaynak kategorisi, akademik üst veri
+            _ensure_column(conn, "research_runs", "research_mode", "TEXT NOT NULL DEFAULT 'web'")
+            _ensure_column(conn, "research_runs", "plan_origin", "TEXT NOT NULL DEFAULT 'auto'")
+            _ensure_column(conn, "research_runs", "llm_provider", "TEXT")
+            _ensure_column(conn, "sources", "source_category", "TEXT NOT NULL DEFAULT 'web'")
+            _ensure_column(conn, "sources", "academic_json", "TEXT")
+            _ensure_column(conn, "sources", "injection_flags_json", "TEXT NOT NULL DEFAULT '[]'")
+            _ensure_column(conn, "sources", "found_by_agent", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(conn, "sub_questions", "assigned_agents_json", "TEXT NOT NULL DEFAULT '[]'")
+            # v8: isteğe bağlı OCR bilgisi (motor, sayfa güvenleri)
+            _ensure_column(conn, "documents", "ocr_json", "TEXT NOT NULL DEFAULT '{}'")
             conn.execute("""
                 UPDATE research_runs SET llm_engine = CASE
                     WHEN mode = 'demo' THEN 'demo'
@@ -312,11 +421,12 @@ def init_db(db_path: Path) -> None:
                     mode = 'demo' OR token_measurement_type IN ('estimated', 'mixed', 'provider')
                 )
             """)
-            existing = conn.execute(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                (CURRENT_SCHEMA_VERSION,),
-            ).fetchone()
-            if existing is None:
+            def _recorded(version: int) -> bool:
+                return conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+                ).fetchone() is not None
+
+            if not _recorded(6):
                 conn.execute("""
                     UPDATE research_runs SET quality_score = (
                         SELECT CASE WHEN json_valid(report_json) THEN
@@ -328,11 +438,21 @@ def init_db(db_path: Path) -> None:
                 """)
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+                    (6, datetime.now(UTC).isoformat(), "P04 v6 şeması: araştırma kalite puanı"),
+                )
+            if not _recorded(7):
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
                     (
-                        CURRENT_SCHEMA_VERSION,
+                        7,
                         datetime.now(UTC).isoformat(),
-                        "P04 v6 şeması: araştırma kalite puanı",
+                        "P04 v7 şeması: akademik mod, RAG belgeleri, sohbet, karşılaştırma, değerlendirme",
                     ),
+                )
+            if not _recorded(8):
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?, ?, ?)",
+                    (8, datetime.now(UTC).isoformat(), "P04 v8 şeması: belge OCR bilgisi"),
                 )
 
 
