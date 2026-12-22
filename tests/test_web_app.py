@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import re
 import sys
+from io import BytesIO
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from pypdf import PdfReader
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -92,6 +94,10 @@ def test_web_app_full_lifecycle_validation_stream_export_and_delete(tmp_path, mo
     r_pdf = client.get(f"/api/runs/{run_id}/export/pdf")
     assert r_pdf.status_code == 200
     assert r_pdf.content.startswith(b"%PDF-")
+    pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(r_pdf.content)).pages)
+    for heading in ("Özet", "Giriş", "Yöntem", "Bulgular", "Tartışma", "Sonuç", "Kaynakça"):
+        assert heading in pdf_text
+    assert "Kısa Yanıt" not in pdf_text
 
     # 7) Kayıt silme işlemi veritabanından temizler
     r_del = client.delete(f"/api/runs/{run_id}")
@@ -270,7 +276,9 @@ def test_v4_runs_migrate_without_losing_existing_reports(tmp_path):
     assert migrated.get("/api/settings").status_code == 200
     assert migrated.get(f"/api/runs/{run_id}").json()["report"]["key_facts"]
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 6
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 8
+    # Yükseltmeden önce mevcut veriler yedeklenir; hiçbir kayıt silinmez
+    assert list((tmp_path / "data/backups").glob("research_assistant.v*.db"))
 
 
 def test_running_stream_status_and_cooperative_cancel(tmp_path, monkeypatch):

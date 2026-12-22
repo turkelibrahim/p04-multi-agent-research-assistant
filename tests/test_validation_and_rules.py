@@ -16,8 +16,8 @@ from p04_research.models import (
 from p04_research.verification_rules import (
     compute_content_fingerprint,
     enforce_verification_guardrails,
-    is_rector_identity_question,
     is_quote_cut_at_boundary,
+    is_rector_identity_question,
     normalize_url,
     quote_matches_source,
     rector_identity_name,

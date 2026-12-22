@@ -292,6 +292,8 @@ _QUALITY_NAMES = {
 _BREAKDOWN_NAMES = {
     "answered_sub_question_ratio": ("Alt soru kapsamı", "Subquestion coverage"),
     "supported_finding_count": ("Destekli bulgular", "Supported findings"),
+    "fully_verified_finding_count": ("Tam doğrulanan bulgular", "Fully verified findings"),
+    "academic_sources_cited": ("Atıf verilen akademik kaynaklar", "Cited academic sources"),
     "trusted_source_ratio": ("Güvenilir kaynak oranı", "Trusted source ratio"),
     "social_sources_used": ("Sosyal kaynak kullanımı", "Social sources used"),
     "local_fallback_used": ("Yedek motor", "Local fallback"),

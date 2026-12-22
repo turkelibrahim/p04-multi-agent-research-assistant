@@ -3,6 +3,7 @@
 import os
 import tempfile
 from dataclasses import replace
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -50,8 +51,12 @@ class WorkspaceSettings(BaseModel):
         allowed_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
         if parsed.scheme not in ("http", "https") or not host:
             raise ValueError("A valid http(s) local URL is required")
-        if host not in allowed_hosts and not host.endswith(".local"):
-            raise ValueError("Local LLM endpoint must point to localhost or a .local host")
+        try:
+            private_ip = ip_address(host).is_private
+        except ValueError:
+            private_ip = False
+        if host not in allowed_hosts and not host.endswith(".local") and not private_ip:
+            raise ValueError("Local LLM endpoint must point to localhost or a private network host")
         return cleaned
 
     @field_validator("preferred_domains", "excluded_domains")

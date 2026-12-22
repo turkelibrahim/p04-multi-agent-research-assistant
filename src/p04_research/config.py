@@ -60,6 +60,8 @@ class AppConfig:
     local_llm_api_key: str = "ollama"
     llm_model: str = ""  # Boşsa EVREN model listesinden otomatik seçilir
     max_output_tokens: int = 6000
+    # Yerel düşünen modellerde (ör. qwen3) iç akıl yürütme çıktı bütçesini tüketip JSON'u keser
+    local_llm_thinking: bool = False
     evren_thinking: bool = False  # Düşünen modellerde iç akıl yürütmeyi kapatmak yanıtı belirgin hızlandırır
     fallback_policy: str = "stop"
     research_options: ResearchOptions = field(default_factory=ResearchOptions)
@@ -82,6 +84,21 @@ class AppConfig:
     search_timeout_sec: int = 20
     total_run_timeout_sec: int = 900
     max_quality_retries: int = 1
+    # Akademik arama (arXiv / Semantic Scholar / Crossref)
+    academic_sources: tuple[str, ...] = ("arxiv", "semantic_scholar", "crossref")
+    semantic_scholar_api_key: str | None = None
+    crossref_mailto: str = ""
+    academic_fetch_fulltext: bool = False
+    # Paralel araştırma ajanları: arama ve LLM için eşzamanlılık sınırları
+    search_concurrency: int = 3
+    evren_concurrency: int = 2  # EVREN hesap başına eşzamanlı istek sınırı
+    local_llm_concurrency: int = 1  # Tek GPU/CPU'da yerel model istekleri sıralı yürütülür
+    # RAG: yerel gömme modeli (Ollama) ve yükleme sınırları
+    embedding_model: str = "nomic-embed-text"
+    embedding_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL
+    max_upload_mb: int = 25
+    max_pdf_pages: int = 400
+    ocr_max_pages: int = 30  # İsteğe bağlı OCR yalnızca kullanıcı seçerse, en çok bu kadar sayfaya uygulanır
     db_path: Path = field(
         default_factory=lambda: _default_project_root() / "data" / "research_assistant.db"
     )
@@ -104,9 +121,18 @@ class AppConfig:
         secrets: list[str] = []
         if self.evren_api_key:
             secrets.append(self.evren_api_key)
+        if self.local_llm_api_key:
+            secrets.append(self.local_llm_api_key)
         if self.tavily_api_key:
             secrets.append(self.tavily_api_key)
+        if self.semantic_scholar_api_key:
+            secrets.append(self.semantic_scholar_api_key)
         return tuple(secrets)
+
+    def llm_concurrency(self, provider: str | None = None) -> int:
+        """Sağlayıcıya göre eşzamanlı LLM isteği sınırı (EVREN: hesap sınırı, Yerel: donanım)."""
+        chosen = provider or self.llm_provider
+        return max(1, self.local_llm_concurrency if chosen == "local_llm" else self.evren_concurrency)
 
 
 def load_config(
@@ -157,6 +183,7 @@ def load_config(
         local_llm_api_key=get_val("LOCAL_LLM_API_KEY", "ollama") or "ollama",
         llm_model=get_val("EVREN_MODEL", "") or "",
         max_output_tokens=_parse_int(get_val("EVREN_MAX_OUTPUT_TOKENS"), 6000),
+        local_llm_thinking=(get_val("LOCAL_LLM_THINKING", "off") or "off").lower() in ("on", "1", "true", "açık", "acik"),
         evren_thinking=(get_val("EVREN_THINKING", "off") or "off").lower() in ("on", "1", "true", "açık", "acik"),
         fallback_policy="continue" if get_val("FALLBACK_POLICY") == "continue" else "stop",
         tavily_api_key=get_val("TAVILY_API_KEY"),
@@ -172,6 +199,22 @@ def load_config(
         search_timeout_sec=_parse_int(get_val("SEARCH_TIMEOUT_SEC"), 20),
         total_run_timeout_sec=_parse_int(get_val("TOTAL_RUN_TIMEOUT_SEC"), 900),
         max_quality_retries=_parse_int(get_val("MAX_QUALITY_RETRIES"), 1),
+        academic_sources=tuple(
+            s for s in (get_val("ACADEMIC_SOURCES", "arxiv,semantic_scholar,crossref") or "").replace(",", " ").split()
+            if s in ("arxiv", "semantic_scholar", "crossref")
+        ) or ("arxiv", "semantic_scholar", "crossref"),
+        semantic_scholar_api_key=get_val("SEMANTIC_SCHOLAR_API_KEY"),
+        crossref_mailto=get_val("CROSSREF_MAILTO", "") or "",
+        academic_fetch_fulltext=(get_val("ACADEMIC_FETCH_FULLTEXT", "off") or "off").lower() in ("on", "1", "true"),
+        search_concurrency=max(1, min(8, _parse_int(get_val("SEARCH_CONCURRENCY"), 3))),
+        evren_concurrency=max(1, min(4, _parse_int(get_val("EVREN_CONCURRENCY"), 2))),
+        local_llm_concurrency=max(1, min(4, _parse_int(get_val("LOCAL_LLM_CONCURRENCY"), 1))),
+        embedding_model=get_val("EMBEDDING_MODEL", "nomic-embed-text") or "nomic-embed-text",
+        embedding_base_url=(get_val("EMBEDDING_BASE_URL", None) or get_val("LOCAL_LLM_BASE_URL", DEFAULT_LOCAL_LLM_BASE_URL)
+                            or DEFAULT_LOCAL_LLM_BASE_URL).rstrip("/"),
+        max_upload_mb=max(1, min(100, _parse_int(get_val("MAX_UPLOAD_MB"), 25))),
+        max_pdf_pages=max(1, min(2000, _parse_int(get_val("MAX_PDF_PAGES"), 400))),
+        ocr_max_pages=max(1, min(200, _parse_int(get_val("OCR_MAX_PAGES"), 30))),
         db_path=db_candidate,
     )
 

@@ -47,6 +47,7 @@ from p04_research.verification_rules import (
     compute_topical_relevance,
     extract_topic,
     is_review_source,
+    looks_turkish,
     normalize_tr_typos,
     normalize_whitespace_nfc,
     wants_detail,
@@ -535,7 +536,8 @@ def _build_academic_synthesis(
         rendered = []
         for claim, verdict in display:
             text = claim.statement.strip().rstrip(".!?")
-            if claim.initial_quote_language != language:
+            # Etiket iddia metninin dili için konur: alıntı İngilizce olsa da iddia rapor diline çevrildiyse etiketlenmez
+            if looks_turkish(text) != is_tr:
                 text = f"{_foreign_note(language)}: «{text}»"
             rendered.append(f"{text} {_cites_for(verdict)}.")
         paragraphs.append(" ".join(rendered))
@@ -1296,6 +1298,20 @@ class ResilientLiveLLMProvider:
 
     def plan(self, question: str, language: str, depth: str, max_initial_queries: int):
         return self._call_with_fallback("plan", question, language, depth, max_initial_queries)
+
+    # --- İsteğe bağlı rapor adımları: yerel yedeğe GEÇMEZ (başarısızlık çağırana bildirilir) -----------------
+    # Çeviri ve model yazımı kısa yanıt rapora zorunlu değildir; hata alırlarsa motor "local_fallback" olarak
+    # değiştirilmez, böylece Yerel LLM / EVREN koşusu yanlışlıkla Yerel Yedek diye etiketlenmez.
+
+    def translate_statements(self, statements: list[str], language: str):
+        if self.engine not in ("evren", "local_llm"):
+            raise ProviderError("unsupported", "Çeviri yalnızca EVREN veya Yerel LLM ile yapılır.", False)
+        return self._llm.translate_statements(statements, language)
+
+    def synthesize_answer(self, **kwargs):
+        if self.engine not in ("evren", "local_llm"):
+            raise ProviderError("unsupported", "Model yazımı yanıt yalnızca EVREN veya Yerel LLM ile üretilir.", False)
+        return self._llm.synthesize_report(**kwargs)
 
     def extract_claims(
         self,
